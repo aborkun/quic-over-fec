@@ -1,0 +1,925 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+// Package crypto is tsubasa's session layer: a one-round-trip authenticated key
+// exchange followed by an AEAD-sealed data channel. It is built entirely from
+// audited standard-library primitives -- X25519 (crypto/ecdh), HKDF-SHA256
+// (crypto/hkdf) and AES-256-GCM (crypto/aes + crypto/cipher). No cipher, MAC or
+// KDF is reimplemented here.
+//
+// SECURITY NOTE. The hand-written part is only the *choreography* below (which
+// public keys get mixed into which HKDF call, the replay window, the handshake
+// framing). That is the part most likely to harbour a bug, so it is kept small
+// and commented. The shape is deliberately WireGuard-like (ephemeral X25519 for
+// forward secrecy, a pre-shared key mixed into the KDF for authentication and
+// to resist a weak ephemeral RNG). If you extend it, get the change reviewed --
+// do not, for example, derive two directions' keys without the direction label,
+// or advance the replay window before the AEAD has authenticated the packet.
+//
+//	Handshake-Init  (C->S):  0x00000000 | ephC[32] | nonce[12] | GCM_kinit(ts | fields | pad)        = 128
+//	Handshake-Resp  (S->C):               ephS[32] | nonce[12] | GCM_kinit(ts | sid | fields | pad)  = 128
+//	Data            (both):  sid[4] | counter[8] | GCM_session(frame)                                (overhead 28)
+//
+// The counter is a key phase, a path and a packet number: see Session.
+//
+// The sealed part of a handshake datagram runs to the datagram's end: the padding
+// is inside it, and a handshake may be longer than 128 bytes. After the fixed
+// part come optional fields, each type[1] | length[1] | value, ended by a zero
+// type -- that is, by the padding. A field of a type this build does not know is
+// skipped. Two are defined: the protocol versions the sender speaks (Init: its
+// lowest and highest; Resp: the one chosen) and its capabilities.
+package crypto
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/ecdh"
+	"crypto/hkdf"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+	"math/big"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/crypto/argon2"
+)
+
+const (
+	// HeaderLen is the cleartext prefix of a wire data packet: sid(4) + counter(8).
+	HeaderLen = 4 + 8
+	// Overhead is the wire bytes a data packet adds on top of the inner frame:
+	// sid(4) + counter(8) + GCM tag(16). Mirror this as sizing.Params.Overhead.
+	Overhead = HeaderLen + 16
+	// HSPadTo is the fixed size of every handshake datagram. 128 < the canonical
+	// drop window (wire >= 312), so handshakes pass without special shaping.
+	HSPadTo = 128
+	// PSKSize is the exact key size expected by the session layer. DerivePSK
+	// always returns this many bytes.
+	PSKSize = 32
+
+	keySize   = PSKSize
+	pubSize   = 32
+	nonceSize = 12
+	tagSize   = 16
+	maxSkewS  = 120 // accepted clock skew for handshake timestamps (seconds)
+
+	hsInitHead = 4 + pubSize + nonceSize // in the clear, before the sealed part
+	hsRespHead = pubSize + nonceSize
+	hsInitMin  = hsInitHead + 8 + tagSize     // 72: sealed part with the timestamp alone
+	hsRespMin  = hsRespHead + 8 + 4 + tagSize // 72: with timestamp and session id
+)
+
+// Version is the protocol version this build speaks and MinVersion the oldest it
+// still does; two ends settle on the highest both speak. A change to the wire
+// that an older peer would misread takes a new version. One an older peer simply
+// cannot use takes a capability bit instead.
+const (
+	Version    uint8 = 1
+	MinVersion uint8 = 1
+)
+
+// Caps is a set of capabilities: optional parts of the protocol that a build
+// implements and says so in the handshake. A part is used on a session when both
+// ends have it (Session.Has).
+type Caps uint64
+
+// CapPQ: after the handshake the two ends run a post-quantum key encapsulation
+// inside the session and move to keys that need it broken as well
+// (Session.Upgrade). Until they have, no application data crosses.
+const CapPQ Caps = 1 << 0
+
+// CapCauchyFEC: use deterministic GF(256) Cauchy MDS repair coefficients for
+// repair indices k+r < 256 (tagged via the MSB of RepairMeta.Seed), falling back
+// to non-colliding pseudorandom RLNC coefficients beyond 255. Guarantees 100%
+// full-rank recovery from any k received symbols with zero wire framing change.
+const CapCauchyFEC Caps = 1 << 2
+
+// Capabilities is what this build announces by default.
+const Capabilities Caps = CapPQ | CapCauchyFEC
+
+// Optional handshake fields.
+const (
+	fieldEnd      = 0
+	fieldVersions = 1 // Init: lowest, highest. Resp: the one chosen -- or, beside session id 0, lowest and highest: a refusal
+	fieldCaps     = 2 // capability bits, byte k holding bits 8k to 8k+7; bytes past the eighth are for later
+)
+
+// VersionError is a handshake that authenticated and found no protocol version
+// both ends speak.
+type VersionError struct {
+	PeerMin, PeerMax uint8 // what the other end speaks
+	Min, Max         uint8 // what this one does
+}
+
+func (e *VersionError) Error() string {
+	return fmt.Sprintf("crypto: no protocol version in common: the peer speaks %d to %d, this build %d to %d",
+		e.PeerMin, e.PeerMax, e.Min, e.Max)
+}
+
+// putFields writes a handshake's optional fields at the start of b; the zeros
+// that follow end them.
+func putFields(b []byte, versions []byte, caps Caps) {
+	b[0], b[1] = fieldVersions, byte(len(versions))
+	n := 2 + copy(b[2:], versions)
+	b[n], b[n+1] = fieldCaps, 8
+	binary.LittleEndian.PutUint64(b[n+2:], uint64(caps))
+}
+
+// parseFields reads the optional fields, skipping any it does not know. ok is
+// false if one runs past the end of b.
+func parseFields(b []byte) (versions []byte, caps Caps, ok bool) {
+	for len(b) >= 2 && b[0] != fieldEnd {
+		t, l := b[0], int(b[1])
+		if 2+l > len(b) {
+			return nil, 0, false
+		}
+		v := b[2 : 2+l]
+		switch t {
+		case fieldVersions:
+			versions = v
+		case fieldCaps:
+			var c [8]byte
+			copy(c[:], v)
+			caps = Caps(binary.LittleEndian.Uint64(c[:]))
+		}
+		b = b[2+l:]
+	}
+	return versions, caps, true
+}
+
+var (
+	ErrShort        = errors.New("crypto: short packet")
+	ErrNotInit      = errors.New("crypto: not a handshake-init")
+	ErrAuth         = errors.New("crypto: authentication failed")
+	ErrStale        = errors.New("crypto: stale handshake timestamp")
+	ErrReplay       = errors.New("crypto: replayed packet")
+	ErrWrongSession = errors.New("crypto: wrong session id")
+	ErrMalformed    = errors.New("crypto: malformed handshake")
+)
+
+// Argon2id parameters for DerivePSK: the second recommended option of RFC 9106
+// (section 4), the one for hosts that cannot spare 2 GiB -- three passes over
+// 64 MiB with four lanes.
+const (
+	pskTime    = 3
+	pskMemory  = 64 << 10 // KiB
+	pskThreads = 4
+)
+
+// pskSalt is fixed: the two ends share a password and nothing else, so there is
+// nowhere to keep a salt of their own. It still separates these keys from any
+// other use of the same password.
+var pskSalt = []byte("tsubasa-psk-v1\x00\x00")
+
+// DerivePSK turns a human password into a 32-byte pre-shared key with Argon2id.
+// The key authenticates every handshake, and a recorded handshake lets an
+// eavesdropper test password guesses offline: each guess must cost real time
+// and memory, or a password a person can remember falls to a few GPU-hours.
+// It still pays to use a long random one -- this is the sole authenticator,
+// there is no PKI.
+//
+// It takes a fraction of a second and 64 MiB each time; derive once and keep
+// the key.
+func DerivePSK(password string) []byte {
+	return argon2.IDKey([]byte(password), pskSalt, pskTime, pskMemory, pskThreads, keySize)
+}
+
+// handshakeKey derives a per-handshake AEAD key by binding the in-clear ephemeral
+// public key(s) into the HKDF info, so no two handshakes ever seal under the same
+// key. That removes the static-key + random-nonce collision horizon the old fixed
+// handshake key had: bind is ephC for the Hello, ephC||ephS for the Resp, and the
+// peer derives the identical key from the same in-clear ephemerals.
+func handshakeKey(psk, bind []byte) []byte {
+	k, err := hkdf.Expand(sha256.New, psk, "tsubasa-handshake-v1|"+string(bind), keySize)
+	if err != nil {
+		panic(err) // unreachable: keySize is far below HKDF's output limit
+	}
+	return k
+}
+
+func concat(a, b []byte) []byte {
+	return append(append(make([]byte, 0, len(a)+len(b)), a...), b...)
+}
+
+func newGCM(key []byte) (cipher.AEAD, error) {
+	block, err := aes.NewCipher(key) // 32-byte key selects AES-256
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(block)
+}
+
+func nonceFor(ctr uint64) []byte {
+	var n [nonceSize]byte
+	binary.BigEndian.PutUint64(n[4:], ctr)
+	return n[:]
+}
+
+// ---- Session (data plane) -------------------------------------------------
+
+// A data packet's 8-byte counter is three fields:
+//
+//	bit 63      the key phase: 0 under the keys the handshake made, 1 under the
+//	            keys of Upgrade
+//	bits 62-56  the path the packet was sent on (0 for a session with one)
+//	bits 55-0   the packet's number on that path under that phase, from 0
+//
+// The whole counter is the nonce, so a key never seals two packets under one
+// nonce; and each (phase, path) has a replay window of its own, so packets on a
+// slow path are not refused for being behind those on a fast one. A session
+// that never upgrades and has one path sends exactly the counters 0, 1, 2...
+const (
+	phaseBit   = uint64(1) << 63
+	pathShift  = 56
+	numberMask = uint64(1)<<pathShift - 1
+
+	// MaxPaths is how many paths a session may number.
+	MaxPaths = 16
+)
+
+// Packet is what the cleartext header of an opened data packet said.
+type Packet struct {
+	Path     uint8  // the path it was sent on
+	Upgraded bool   // sealed under the keys of Upgrade
+	Number   uint64 // its number on that path, under that phase
+}
+
+// ParseCounter splits the 8-byte counter of a data packet into its fields.
+func ParseCounter(ctr uint64) Packet {
+	return Packet{Path: uint8(ctr >> pathShift & 0x7f), Upgraded: ctr&phaseBit != 0, Number: ctr & numberMask}
+}
+
+// keys is one phase's pair of AEADs.
+type keys struct {
+	send, recv cipher.AEAD
+}
+
+// Session is an established, keyed channel. Seal and Open may be called from
+// any goroutines.
+type Session struct {
+	id        uint32
+	initiator bool
+
+	version uint8 // the protocol version the handshake settled on
+	caps    Caps  // capabilities both ends announced
+
+	// chain is what Upgrade derives the second phase's keys from, with the secret
+	// it is given. Kept only on a session whose ends both announced CapPQ.
+	chain []byte
+
+	mu       sync.Mutex
+	phase    [2]atomic.Pointer[keys]    // [1] is nil until Upgrade
+	sendNum  [2][MaxPaths]uint64        // next number, by phase and path
+	windows  [2][MaxPaths]*replayWindow // allocated at a path's first packet
+	upgraded atomic.Bool                // Upgrade has run: Seal uses phase 1
+}
+
+// ID is the 4-byte session identifier carried in every data packet. The server
+// uses it to demultiplex; it is random and non-zero.
+func (s *Session) ID() uint32 { return s.id }
+
+// Version is the protocol version the two ends settled on.
+func (s *Session) Version() uint8 { return s.version }
+
+// Has reports whether both ends announced every capability in c.
+func (s *Session) Has(c Caps) bool { return s.caps&c == c }
+
+// Upgraded reports whether Upgrade has run.
+func (s *Session) Upgraded() bool {
+	return s.upgraded.Load()
+}
+
+// Seal wraps an inner frame into a wire data packet on path 0, under the
+// session's current keys.
+func (s *Session) Seal(frame []byte) []byte { return s.seal(0, false, frame) }
+
+// SealPath is Seal on a path of the caller's choosing, below MaxPaths.
+func (s *Session) SealPath(path uint8, frame []byte) []byte { return s.seal(path, false, frame) }
+
+// SealInitial is Seal under the keys the handshake made, whether or not the
+// session has been upgraded since: for the frames of the exchange that leads to
+// Upgrade, which a peer that has not finished it must still be able to read.
+func (s *Session) SealInitial(frame []byte) []byte { return s.seal(0, true, frame) }
+
+// SealPathAppend wraps frame into dst (reusing dst's backing array when it has
+// capacity >= Overhead+len(frame)) and returns the sealed wire datagram.
+func (s *Session) SealPathAppend(dst []byte, path uint8, frame []byte) []byte {
+	return s.sealInto(dst, path, false, frame)
+}
+
+// SealPathInPlace seals a plaintext frame already positioned at
+// buf[HeaderLen : HeaderLen+frameLen] in place. buf must have
+// cap(buf) >= Overhead+frameLen. Returns the sealed wire datagram.
+func (s *Session) SealPathInPlace(buf []byte, path uint8, frameLen int) []byte {
+	k, ctr := s.nextSend(path, false)
+	need := Overhead + frameLen
+	if cap(buf) < need {
+		panic("crypto: SealPathInPlace buffer too small")
+	}
+	buf = buf[:need]
+	binary.BigEndian.PutUint32(buf[0:4], s.id)
+	binary.BigEndian.PutUint64(buf[4:12], ctr)
+	var nonce [nonceSize]byte
+	binary.BigEndian.PutUint64(nonce[4:], ctr)
+	return k.send.Seal(buf[:HeaderLen], nonce[:], buf[HeaderLen:HeaderLen+frameLen], buf[0:HeaderLen])
+}
+
+func (s *Session) nextSend(path uint8, initial bool) (*keys, uint64) {
+	if path >= MaxPaths {
+		panic("crypto: path out of range")
+	}
+	s.mu.Lock()
+	ph := 0
+	if s.upgraded.Load() && !initial {
+		ph = 1
+	}
+	k := s.phase[ph].Load()
+	num := s.sendNum[ph][path]
+	s.sendNum[ph][path]++
+	s.mu.Unlock()
+	if num > numberMask {
+		panic("crypto: packet numbers exhausted") // 2^56 packets on one path
+	}
+	return k, uint64(ph)<<63 | uint64(path)<<pathShift | num
+}
+
+func (s *Session) seal(path uint8, initial bool, frame []byte) []byte {
+	return s.sealInto(nil, path, initial, frame)
+}
+
+func (s *Session) sealInto(dst []byte, path uint8, initial bool, frame []byte) []byte {
+	k, ctr := s.nextSend(path, initial)
+	need := Overhead + len(frame)
+	var out []byte
+	if cap(dst) >= need {
+		out = dst[:HeaderLen]
+	} else {
+		out = make([]byte, HeaderLen, need)
+	}
+	binary.BigEndian.PutUint32(out[0:4], s.id)
+	binary.BigEndian.PutUint64(out[4:12], ctr)
+	var nonce [nonceSize]byte
+	binary.BigEndian.PutUint64(nonce[4:], ctr)
+	// AAD = the cleartext header, so id+counter are authenticated.
+	return k.send.Seal(out, nonce[:], frame, out[0:HeaderLen])
+}
+
+// Open authenticates and decrypts a wire data packet into its inner frame.
+// It rejects replays only after the AEAD has verified the packet, so forged
+// counters cannot advance the replay window.
+func (s *Session) Open(wire []byte) ([]byte, error) {
+	pt, _, err := s.OpenPacket(wire)
+	return pt, err
+}
+
+// OpenPacket is Open that also says which path the packet came on and which
+// keys it was under. A packet under the second phase's keys before Upgrade has
+// run does not authenticate: there is nothing to open it with yet.
+func (s *Session) OpenPacket(wire []byte) ([]byte, Packet, error) {
+	return s.OpenPacketInto(nil, wire)
+}
+
+// OpenPacketInto is OpenPacket that appends the decrypted plaintext to dst[:0],
+// allowing the caller to reuse a scratch buffer across packets.
+func (s *Session) OpenPacketInto(dst, wire []byte) ([]byte, Packet, error) {
+	if len(wire) < Overhead {
+		return nil, Packet{}, ErrShort
+	}
+	if id := binary.BigEndian.Uint32(wire[0:4]); id != s.id {
+		return nil, Packet{}, ErrWrongSession
+	}
+	ctr := binary.BigEndian.Uint64(wire[4:12])
+	pk := ParseCounter(ctr)
+	ph := 0
+	if pk.Upgraded {
+		ph = 1
+	}
+	k := s.phase[ph].Load()
+	if k == nil || pk.Path >= MaxPaths {
+		return nil, Packet{}, ErrAuth
+	}
+	var nonce [nonceSize]byte
+	binary.BigEndian.PutUint64(nonce[4:], ctr)
+	pt, err := k.recv.Open(dst[:0], nonce[:], wire[HeaderLen:], wire[0:HeaderLen])
+	if err != nil {
+		return nil, Packet{}, ErrAuth
+	}
+	s.mu.Lock()
+	w := s.windows[ph][pk.Path]
+	if w == nil {
+		w = new(replayWindow)
+		s.windows[ph][pk.Path] = w
+	}
+	v := w.admit(pk.Number)
+	s.mu.Unlock()
+	switch v {
+	case replayDuplicate:
+		return nil, Packet{}, ErrReplay
+	case replayTooOld:
+		return nil, Packet{}, ErrReplayTooOld
+	}
+	return pt, pk, nil
+}
+
+// ErrNoUpgrade is Upgrade on a session that cannot take one: its ends did not
+// both announce CapPQ, or it has been upgraded already.
+var ErrNoUpgrade = errors.New("crypto: the session takes no upgrade")
+
+// Upgrade gives the session a second set of keys, derived from the first
+// handshake's chain key and from shared -- a secret the two ends have agreed on
+// since, inside the session. From here Seal uses the new keys, and Open takes
+// packets under either set; the caller decides what it still accepts under the
+// old one (OpenPacket says which a packet was under). transcript is the public
+// material of that agreement, bound into the keys so that both ends must have
+// seen the same exchange.
+//
+// What this is for: the first keys rest on X25519 and on the pre-shared key.
+// Someone who records the session, later learns the pre-shared key, and can
+// break X25519 has them. With shared from a post-quantum KEM, the second keys
+// need that broken too.
+func (s *Session) Upgrade(shared, transcript []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.chain == nil { // never agreed, or used already
+		return ErrNoUpgrade
+	}
+	// The chain key goes in as the salt: without the first handshake's secrets the
+	// new secret alone derives nothing.
+	prk, err := hkdf.Extract(sha256.New, shared, s.chain)
+	if err != nil {
+		return err
+	}
+	h := sha256.Sum256(transcript)
+	k, err := directionalKeys(prk, "pq v1|"+string(h[:]), s.initiator)
+	if err != nil {
+		return err
+	}
+	s.phase[1].Store(k)
+	s.upgraded.Store(true)
+	s.chain = nil
+	return nil
+}
+
+// directionalKeys expands prk into the two directions' keys and returns them
+// the right way round for this end.
+func directionalKeys(prk []byte, context string, initiator bool) (*keys, error) {
+	kC2S, err := hkdf.Expand(sha256.New, prk, "tsubasa key c2s "+context, keySize)
+	if err != nil {
+		return nil, err
+	}
+	kS2C, err := hkdf.Expand(sha256.New, prk, "tsubasa key s2c "+context, keySize)
+	if err != nil {
+		return nil, err
+	}
+	sendKey, recvKey := kS2C, kC2S
+	if initiator {
+		sendKey, recvKey = kC2S, kS2C
+	}
+	send, err := newGCM(sendKey)
+	if err != nil {
+		return nil, err
+	}
+	recv, err := newGCM(recvKey)
+	if err != nil {
+		return nil, err
+	}
+	return &keys{send: send, recv: recv}, nil
+}
+
+func newSession(psk, dh, ephC, ephS []byte, sid uint32, initiator bool, version uint8, caps Caps) (*Session, error) {
+	// Bind the PSK in as the extract salt: without it an attacker who somehow
+	// learned dh still cannot derive the traffic keys.
+	prk, err := hkdf.Extract(sha256.New, dh, psk)
+	if err != nil {
+		return nil, err
+	}
+	// Bind the full transcript (both ephemeral public keys, and the version
+	// settled on) into the expansion.
+	transcript := string(ephC) + string(ephS) + string([]byte{version})
+	k, err := directionalKeys(prk, "v0|"+transcript, initiator)
+	if err != nil {
+		return nil, err
+	}
+	s := &Session{id: sid, initiator: initiator, version: version, caps: caps}
+	s.phase[0].Store(k)
+	if caps&CapPQ != 0 {
+		// The capabilities are part of what this key says was agreed, so two ends
+		// that disagree about them derive different chains.
+		var c [8]byte
+		binary.LittleEndian.PutUint64(c[:], uint64(caps))
+		if s.chain, err = hkdf.Expand(sha256.New, prk, "tsubasa chain v1|"+transcript+string(c[:]), keySize); err != nil {
+			return nil, err
+		}
+	}
+	return s, nil
+}
+
+// ---- Handshake: initiator (client) ----------------------------------------
+
+type Initiator struct {
+	psk  []byte
+	priv *ecdh.PrivateKey
+
+	min, max       uint8 // the versions offered
+	caps           Caps
+	padMin, padMax int // optional random handshake datagram size range (0,0 => fixed HSPadTo)
+}
+
+func NewInitiator(psk []byte) (*Initiator, error) {
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	return &Initiator{psk: psk, priv: priv, min: MinVersion, max: Version, caps: Capabilities}, nil
+}
+
+// Offer sets the protocol versions the initiator offers, in place of the ones
+// this build speaks: for a tool that asks a server what it speaks, and for tests.
+func (i *Initiator) Offer(min, max uint8) { i.min, i.max = min, max }
+
+// Announce sets the capabilities the initiator announces, in place of this
+// build's: for an end that is to do without one of them, and for tests.
+func (i *Initiator) Announce(c Caps) { i.caps = c }
+
+// PadRange configures a random total datagram length in [minLen, maxLen] for
+// Hello(). Both bounds are floored at HSPadTo; passing (0, 0) restores the
+// legacy fixed HSPadTo (128-byte) handshake size.
+func (i *Initiator) PadRange(minLen, maxLen int) { i.padMin, i.padMax = minLen, maxLen }
+
+func chooseHSPadLen(minLen, maxLen int) int {
+	if minLen <= 0 && maxLen <= 0 {
+		return HSPadTo
+	}
+	if minLen < HSPadTo {
+		minLen = HSPadTo
+	}
+	if maxLen <= minLen {
+		return minLen
+	}
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(maxLen-minLen+1)))
+	if err != nil {
+		return minLen
+	}
+	return minLen + int(n.Int64())
+}
+
+// Hello returns the Handshake-Init datagram to send to the server.
+func (i *Initiator) Hello() ([]byte, error) {
+	ephC := i.priv.PublicKey().Bytes()
+	aead, err := newGCM(handshakeKey(i.psk, ephC)) // per-handshake key bound to ephC
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, nonceSize)
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	totalLen := chooseHSPadLen(i.padMin, i.padMax)
+	pt := make([]byte, totalLen-hsInitHead-tagSize) // timestamp, fields, padding
+	binary.BigEndian.PutUint64(pt, uint64(time.Now().Unix()))
+	putFields(pt[8:], []byte{i.min, i.max}, i.caps)
+
+	out := make([]byte, 0, totalLen)
+	out = append(out, 0, 0, 0, 0) // sid=0 marks a handshake-init
+	out = append(out, ephC...)
+	out = append(out, nonce...)
+	return aead.Seal(out, nonce, pt, ephC), nil // AAD = ephC
+}
+
+// Finish consumes the server's Handshake-Resp and returns the live session.
+func (i *Initiator) Finish(resp []byte) (*Session, error) {
+	if len(resp) < hsRespMin {
+		return nil, ErrShort
+	}
+	ephS := resp[0:pubSize]
+	nonce := resp[pubSize:hsRespHead]
+	ct := resp[hsRespHead:]
+
+	ephC := i.priv.PublicKey().Bytes()
+	aead, err := newGCM(handshakeKey(i.psk, concat(ephC, ephS))) // Resp key binds ephC||ephS
+	if err != nil {
+		return nil, err
+	}
+	pt, err := aead.Open(nil, nonce, ct, ephS) // AAD = ephS
+	if err != nil {
+		return nil, ErrAuth
+	}
+	rawTS := binary.BigEndian.Uint64(pt[0:8])
+	if rawTS > math.MaxInt64 {
+		return nil, ErrStale
+	}
+	ts := int64(rawTS)
+	now := time.Now().Unix()
+	if ts < now-maxSkewS || ts > now+maxSkewS {
+		return nil, ErrStale
+	}
+	sid := binary.BigEndian.Uint32(pt[8:12])
+	versions, peerCaps, ok := parseFields(pt[12:])
+	if !ok {
+		return nil, ErrMalformed
+	}
+	if sid == 0 { // no session: the responder says which versions it speaks instead
+		if len(versions) == 2 {
+			return nil, &VersionError{PeerMin: versions[0], PeerMax: versions[1], Min: i.min, Max: i.max}
+		}
+		return nil, ErrMalformed
+	}
+	if len(versions) != 1 || versions[0] < i.min || versions[0] > i.max {
+		return nil, ErrMalformed // a version that was not offered
+	}
+
+	peer, err := ecdh.X25519().NewPublicKey(ephS)
+	if err != nil {
+		return nil, err
+	}
+	dh, err := i.priv.ECDH(peer)
+	if err != nil {
+		return nil, err
+	}
+	return newSession(i.psk, dh, i.priv.PublicKey().Bytes(), ephS, sid, true, versions[0], i.caps&peerCaps)
+}
+
+// ---- Handshake: responder (server) ----------------------------------------
+
+type Responder struct {
+	psks [][]byte // the keys accepted; a handshake authenticates under exactly one
+
+	min, max       uint8 // the versions spoken
+	caps           Caps
+	padMin, padMax int // optional random Handshake-Resp size range (0,0 => fixed HSPadTo)
+
+	mu   sync.Mutex
+	seen map[[pubSize]byte]int64 // ephC -> unix ts, for handshake replay rejection
+}
+
+func NewResponder(psk []byte) *Responder { return NewMultiResponder([][]byte{psk}) }
+
+// NewMultiResponder accepts handshakes made under any of psks, and says which
+// (see AcceptKey): a server that gives each client its own key learns from the
+// handshake which client it is talking to.
+func NewMultiResponder(psks [][]byte) *Responder {
+	return &Responder{psks: psks, min: MinVersion, max: Version, caps: Capabilities, seen: make(map[[pubSize]byte]int64)}
+}
+
+// Speak sets the protocol versions the responder accepts, in place of the ones
+// this build speaks: to stop serving an old one, and for tests.
+func (r *Responder) Speak(min, max uint8) { r.min, r.max = min, max }
+
+// Announce sets the capabilities the responder announces, in place of this
+// build's.
+func (r *Responder) Announce(c Caps) { r.caps = c }
+
+// PadRange configures a random total datagram length in [minLen, maxLen] for
+// Handshake-Resp. Both bounds are floored at HSPadTo; passing (0, 0) restores
+// the legacy fixed HSPadTo (128-byte) response size.
+func (r *Responder) PadRange(minLen, maxLen int) { r.padMin, r.padMax = minLen, maxLen }
+
+// IsInit reports whether a received datagram is a handshake-init (sid prefix 0).
+func IsInit(pkt []byte) bool {
+	return len(pkt) >= 4 && binary.BigEndian.Uint32(pkt[0:4]) == 0
+}
+
+// Accept validates a Handshake-Init and returns the Handshake-Resp to send back
+// plus the established session. Errors with ErrNotInit if pkt is not an init.
+// With a *VersionError there is a response and no session: the init
+// authenticated, the two ends share no protocol version, and the response tells
+// the peer so.
+func (r *Responder) Accept(pkt []byte) (resp []byte, s *Session, err error) {
+	resp, s, _, err = r.AcceptKey(pkt, -1)
+	return resp, s, err
+}
+
+// AcceptKey is Accept that also reports which of the responder's keys the
+// handshake was made under. only >= 0 tries that key alone -- for a caller that
+// already knows which key the datagram belongs to, as the outer obfuscation tells
+// a server -- and only < 0 tries each in turn.
+func (r *Responder) AcceptKey(pkt []byte, only int) (resp []byte, s *Session, key int, err error) {
+	if len(pkt) < hsInitMin {
+		return nil, nil, 0, ErrShort
+	}
+	if !IsInit(pkt) {
+		return nil, nil, 0, ErrNotInit
+	}
+	ephC := pkt[4 : 4+pubSize]
+	nonce := pkt[4+pubSize : hsInitHead]
+	ct := pkt[hsInitHead:]
+
+	var pt []byte
+	key = -1
+	for i, psk := range r.psks {
+		if only >= 0 && i != only {
+			continue
+		}
+		openAEAD, err := newGCM(handshakeKey(psk, ephC)) // Hello key binds ephC
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		if pt, err = openAEAD.Open(nil, nonce, ct, ephC); err == nil { // AAD = ephC
+			key = i
+			break
+		}
+	}
+	if key < 0 {
+		return nil, nil, 0, ErrAuth
+	}
+	resp, s, err = r.accept(r.psks[key], ephC, pt)
+	return resp, s, key, err
+}
+
+// accept completes a handshake whose init authenticated under psk.
+func (r *Responder) accept(psk, ephC, pt []byte) (resp []byte, s *Session, err error) {
+	rawTS := binary.BigEndian.Uint64(pt[0:8])
+	if rawTS > math.MaxInt64 {
+		return nil, nil, ErrStale
+	}
+	ts := int64(rawTS)
+	now := time.Now().Unix()
+	if ts < now-maxSkewS || ts > now+maxSkewS {
+		return nil, nil, ErrStale
+	}
+	versions, peerCaps, ok := parseFields(pt[8:])
+	if !ok || len(versions) != 2 || versions[0] > versions[1] {
+		return nil, nil, ErrMalformed
+	}
+
+	var key [pubSize]byte
+	copy(key[:], ephC)
+	r.mu.Lock()
+	for k, t := range r.seen { // opportunistic prune
+		if now-t > 2*maxSkewS {
+			delete(r.seen, k)
+		}
+	}
+	if _, dup := r.seen[key]; dup {
+		r.mu.Unlock()
+		return nil, nil, ErrReplay
+	}
+	r.seen[key] = now
+	r.mu.Unlock()
+
+	version := min(versions[1], r.max) // the highest both speak, if there is one
+	if version < versions[0] || version < r.min {
+		// Say which versions this end speaks, in a response only the holder of the
+		// key can read, so that the peer's log names the reason and not a timeout.
+		// No session comes of it, so the "ephemeral key" is 32 random bytes.
+		none := make([]byte, pubSize)
+		if _, err := rand.Read(none); err != nil {
+			return nil, nil, err
+		}
+		resp, err := r.respond(psk, ephC, none, now, 0, []byte{r.min, r.max})
+		if err != nil {
+			return nil, nil, err
+		}
+		return resp, nil, &VersionError{PeerMin: versions[0], PeerMax: versions[1], Min: r.min, Max: r.max}
+	}
+
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, nil, err
+	}
+	ephS := priv.PublicKey().Bytes()
+	peer, err := ecdh.X25519().NewPublicKey(ephC)
+	if err != nil {
+		return nil, nil, err
+	}
+	dh, err := priv.ECDH(peer)
+	if err != nil {
+		return nil, nil, err
+	}
+	sid := randSessionID()
+	sess, err := newSession(psk, dh, ephC, ephS, sid, false, version, r.caps&peerCaps)
+	if err != nil {
+		return nil, nil, err
+	}
+	resp, err = r.respond(psk, ephC, ephS, now, sid, []byte{version})
+	if err != nil {
+		return nil, nil, err
+	}
+	return resp, sess, nil
+}
+
+// respond seals a Handshake-Resp: timestamp, session id, fields, padding.
+func (r *Responder) respond(psk, ephC, ephS []byte, now int64, sid uint32, versions []byte) ([]byte, error) {
+	nonce := make([]byte, nonceSize)
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	totalLen := chooseHSPadLen(r.padMin, r.padMax)
+	pt := make([]byte, totalLen-hsRespHead-tagSize)
+	binary.BigEndian.PutUint64(pt[0:8], uint64(now))
+	binary.BigEndian.PutUint32(pt[8:12], sid)
+	putFields(pt[12:], versions, r.caps)
+
+	aead, err := newGCM(handshakeKey(psk, concat(ephC, ephS))) // Resp key binds ephC||ephS
+	if err != nil {
+		return nil, err
+	}
+	resp := make([]byte, 0, totalLen)
+	resp = append(resp, ephS...)
+	resp = append(resp, nonce...)
+	return aead.Seal(resp, nonce, pt, ephS), nil // AAD = ephS
+}
+
+func randSessionID() uint32 {
+	var b [4]byte
+	for {
+		if _, err := rand.Read(b[:]); err != nil {
+			panic(err)
+		}
+		if v := binary.BigEndian.Uint32(b[:]); v != 0 {
+			return v
+		}
+	}
+}
+
+// ErrReplayTooOld is returned for an authenticated packet whose counter is older
+// than the anti-replay window still tracks. It is not necessarily an attack: a
+// path that reorders more deeply than the window produces it too, and those
+// packets are then lost exactly as if the path had dropped them. It wraps
+// ErrReplay, so existing replay checks keep matching.
+var ErrReplayTooOld error = replayTooOldError{}
+
+type replayTooOldError struct{}
+
+func (replayTooOldError) Error() string {
+	return "crypto: packet counter older than the replay window"
+}
+func (replayTooOldError) Unwrap() error { return ErrReplay }
+
+// ---- replay window (anti-replay for the data plane) -----------------------
+
+// The anti-replay window has to be wide enough for the path, not just for an
+// attacker. A counter older than the window remembers is refused, and on a path
+// that reorders more deeply than the window that refusal throws away ordinary
+// traffic that did arrive. The real Shanghai<->Tokyo path reordered echoed
+// datagrams up to 190 packets deep at 10k pps, so the previous 64-counter window
+// refused every one of those. 8128 counters leaves two orders of magnitude of
+// headroom for 1 KiB per session; every counter is still accepted at most once,
+// so replay protection is unchanged — only how late a genuine packet may be.
+const (
+	replayBlockBits  = 64
+	replayRingBlocks = 128
+	replayWindowSize = (replayRingBlocks - 1) * replayBlockBits // 8128 counters
+)
+
+// replayWindow is an RFC 6479 anti-replay filter: a ring of 64-bit blocks that
+// slides by clearing whole blocks, so its cost does not grow with the window. It
+// is not goroutine-safe; Session guards it with recvMu.
+type replayWindow struct {
+	last uint64
+	ring [replayRingBlocks]uint64
+	init bool
+}
+
+// replayVerdict says why a counter was or was not admitted, so a packet that
+// arrived too late for the window can be told apart from a real duplicate.
+type replayVerdict int
+
+const (
+	replayAccepted replayVerdict = iota
+	replayDuplicate
+	replayTooOld
+)
+
+func (w *replayWindow) check(ctr uint64) bool { return w.admit(ctr) == replayAccepted }
+
+func (w *replayWindow) admit(ctr uint64) replayVerdict {
+	if !w.init {
+		w.init = true
+		w.last = ctr
+		w.mark(ctr)
+		return replayAccepted
+	}
+	if ctr > w.last {
+		// Slide forward. Every block after the old head, up to and including the
+		// new head's block, belongs to counters never seen; clearing at most the
+		// whole ring keeps a huge jump bounded.
+		cur, next := w.last/replayBlockBits, ctr/replayBlockBits
+		for b, n := cur+1, 0; b <= next && n < replayRingBlocks; b, n = b+1, n+1 {
+			w.ring[b%replayRingBlocks] = 0
+		}
+		w.last = ctr
+		w.mark(ctr)
+		return replayAccepted
+	}
+	// An accepted old counter is at most replayRingBlocks-1 blocks behind the
+	// head, so its block has not been reused by the ring yet.
+	if w.last-ctr >= replayWindowSize {
+		return replayTooOld
+	}
+	blk := &w.ring[(ctr/replayBlockBits)%replayRingBlocks]
+	bit := uint64(1) << (ctr % replayBlockBits)
+	if *blk&bit != 0 {
+		return replayDuplicate
+	}
+	*blk |= bit
+	return replayAccepted
+}
+
+func (w *replayWindow) mark(ctr uint64) {
+	w.ring[(ctr/replayBlockBits)%replayRingBlocks] |= uint64(1) << (ctr % replayBlockBits)
+}

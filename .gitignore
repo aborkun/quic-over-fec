@@ -1,0 +1,5 @@
+/qof-bench
+*.exe
+*.out
+*.test
+*.prof
