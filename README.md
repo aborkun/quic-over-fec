@@ -64,9 +64,14 @@ No arbitrary remote proxying, no TUN/VPN layer, and no HTTP/3 carrier are includ
 All measurements below were run in-process over loopback using [`github.com/aborkun/netem-udp`](https://github.com/aborkun/netem-udp) via `cmd/qof-bench` on:
 
 - **Hardware**: `Intel(R) Core(TM) i3-9100T CPU @ 3.10GHz` (`linux/amd64`, Linux 6.14)
-- **Baseline**: Plain `quic-go` (NewReno) running the exact same `quic-go v0.66.0` codebase, matching inner MTU (`1350 B`), matching stream/connection flow-control windows (`4/32 MiB` stream, `8/64 MiB` connection), and enjoying the same GSO and `ackhandler` optimizations.
+- **Three-way ablation**: All three variants run the exact same `third_party/quic-go` (`v0.66.0`) codebase with matching inner MTU (`1350 B`), flow-control windows (`4/32 MiB` stream, `8/64 MiB` connection), GSO, and `ackhandler` optimizations:
+  1. **Plain `quic-go` (NewReno)**: stock loss-based congestion control (`UseBBR: false`, RFC 9002 `PacketThreshold = 3`).
+  2. **`quic-go` (BBR, no FEC)**: identical BBR congestion controller (`UseBBR: true`, RFC 9002 `PacketThreshold = 3`) directly over UDP without FEC — separates the congestion-control gain (`NewReno -> BBR`) from the actual FEC/HARQ effect.
+  3. **`quic-over-fec` (BBR + FEC)**: `UseBBR: true`, `PacketThreshold = 64` over `tsubasa`'s Dual-Lane Cauchy MDS FEC + HARQ outer layer.
 - **Overhead metric**: `Wire Overhead = (Down.RxBytes + Up.RxBytes) / appBytes` measured across both directions at `netem-udp` ingress (including queue-dropped attempts, transit-dropped packets, FEC repairs, encryption/framing headers, and bidirectional ACKs/NACKs).
 - **Rate-cap ordering**: By default (`netem-udp` without `-drop-first`), the rate cap and tail-drop queue run *before* Markov transit loss (modeling an upstream egress policer). Surviving wire traffic cannot exceed `RateMbps * (1 - Loss)` (e.g., 35 Mbps at a 50 Mbps cap with 30% loss), while ingress `Wire Overhead` still counts any overshoot attempts rejected at the shaper's tail-drop queue. Pass `-drop-first` to `qof-bench` to instead model a downstream bottleneck after a lossy hop.
+
+> **Reading the ablation**: Switching from NewReno to BBR alone accounts for most of the gain over stock `quic-go` at light loss (0%–10%), where `quic-go (BBR, no FEC)` is faster and uses roughly half the wire bytes. Adding proactive Cauchy MDS FEC starts paying off for **short-object tail latency** at 10%–20% loss (`3.3x–5.9x` faster p90 vs BBR-only), **uncapped bulk throughput** at 15%–50% loss (`3.8x–52.7x` vs BBR-only), and **rate-capped bulk throughput** once random loss reaches ~20%–30% (`1.02x–1.62x` vs BBR-only).
 
 ### 1. Loss Sweep (Unlimited Rate, `dur=10s`, `streams=1`, `paths=1`, `seed=42`)
 
@@ -74,14 +79,14 @@ All measurements below were run in-process over loopback using [`github.com/abor
 go run ./cmd/qof-bench -mode sweep -dur 10s -streams 1
 ```
 
-| Profile | Plain `quic-go` (Mbps / Wire Overhead) | `quic-over-fec` (Mbps / Wire Overhead) | Speedup |
-| --- | ---: | ---: | ---: |
-| 0% loss, 100ms RTT | 321.98 Mbps / 1.03x | 276.10 Mbps / 1.92x | 0.86x |
-| 5% loss, 100ms RTT | 0.70 Mbps / 1.09x | 206.56 Mbps / 1.97x | 296.64x |
-| 15% loss, 100ms RTT | 0.33 Mbps / 1.27x | 219.11 Mbps / 2.37x | 669.99x |
-| 15% burst (corr=0.50), 100ms RTT | 0.48 Mbps / 1.23x | 252.31 Mbps / 2.30x | 531.15x |
-| 30% loss, 100ms RTT | 0.10 Mbps / 1.91x | 194.63 Mbps / 2.93x | 1893.87x |
-| 50% loss, 100ms RTT | 0.02 Mbps / 4.12x | 183.18 Mbps / 3.63x | 10833.78x |
+| Profile | Plain `quic-go` (NewReno) | `quic-go` (BBR, no FEC) | `quic-over-fec` (BBR + FEC) | vs BBR |
+| --- | ---: | ---: | ---: | ---: |
+| 0% loss, 100ms RTT | 294.27 Mbps / 1.03x | 522.55 Mbps / 1.16x | 241.99 Mbps / 2.06x | 0.46x |
+| 5% loss, 100ms RTT | 0.75 Mbps / 1.09x | 273.11 Mbps / 1.26x | 207.29 Mbps / 2.19x | 0.76x |
+| 15% loss, 100ms RTT | 0.37 Mbps / 1.24x | 61.02 Mbps / 1.42x | 228.76 Mbps / 2.34x | 3.75x |
+| 15% burst (c=0.50), 100ms RTT | 0.50 Mbps / 1.22x | 61.49 Mbps / 1.34x | 236.18 Mbps / 2.20x | 3.84x |
+| 30% loss, 100ms RTT | 0.16 Mbps / 1.70x | 42.42 Mbps / 1.51x | 159.13 Mbps / 2.97x | 3.75x |
+| 50% loss, 100ms RTT | 0.01 Mbps / 0.87x | 3.60 Mbps / 1.60x | 189.30 Mbps / 3.52x | 52.65x |
 
 ### 2. 64 KiB Object Completion Latency (20 Sequential Requests, Warm Conn, `paths=1`, `seed=42`)
 
@@ -89,11 +94,11 @@ go run ./cmd/qof-bench -mode sweep -dur 10s -streams 1
 go run ./cmd/qof-bench -mode ttfb
 ```
 
-| Profile | Plain `quic-go` (p50 / p90) | `quic-over-fec` (p50 / p90) | p90 Speedup |
-| --- | ---: | ---: | ---: |
-| 0% loss, 80ms RTT | 98.4ms / 99.4ms | 111.7ms / 114.5ms | 0.87x |
-| 10% loss, 80ms RTT | 929.6ms / 1199.4ms | 105.4ms / 113.7ms | 10.55x |
-| 20% loss, 80ms RTT | 1736.9ms / 2508.6ms | 112.8ms / 114.6ms | 21.89x |
+| Profile | Plain `quic-go` (NewReno) | `quic-go` (BBR, no FEC) | `quic-over-fec` (BBR + FEC) | p90 vs BBR |
+| --- | ---: | ---: | ---: | ---: |
+| 0% loss, 80ms RTT | 98.3ms / 100.3ms | 110.8ms / 113.0ms | 105.0ms / 108.0ms | 1.05x |
+| 10% loss, 80ms RTT | 975.5ms / 1116.1ms | 212.7ms / 371.4ms | 105.6ms / 113.6ms | 3.27x |
+| 20% loss, 80ms RTT | 1762.7ms / 2228.4ms | 414.2ms / 695.2ms | 114.4ms / 118.9ms | 5.85x |
 
 ### 3. Rate-Capped Bottleneck (`dur=10s`, `streams=1`, `paths=1`, `seed=42`, limit-first egress cap)
 
@@ -101,12 +106,12 @@ go run ./cmd/qof-bench -mode ttfb
 go run ./cmd/qof-bench -mode capped -dur 10s
 ```
 
-| Profile | Plain `quic-go` (Mbps / Wire Overhead) | `quic-over-fec` (Mbps / Wire Overhead) | Speedup |
-| --- | ---: | ---: | ---: |
-| 100 Mbps cap, 0% loss, 80ms RTT | 95.83 Mbps / 1.03x | 74.99 Mbps / 2.24x | 0.78x |
-| 100 Mbps cap, 10% loss, 80ms RTT | 0.62 Mbps / 1.15x | 60.86 Mbps / 2.42x | 98.39x |
-| 100 Mbps cap, 20% loss, 80ms RTT | 0.33 Mbps / 1.33x | 55.55 Mbps / 2.46x | 167.58x |
-| 50 Mbps cap, 30% loss, 80ms RTT | 0.15 Mbps / 1.73x | 23.18 Mbps / 2.98x | 157.54x |
+| Profile | Plain `quic-go` (NewReno) | `quic-go` (BBR, no FEC) | `quic-over-fec` (BBR + FEC) | vs BBR |
+| --- | ---: | ---: | ---: | ---: |
+| 100 Mbps cap, 0% loss, 80ms RTT | 95.82 Mbps / 1.02x | 94.29 Mbps / 1.11x | 75.61 Mbps / 2.27x | 0.80x |
+| 100 Mbps cap, 10% loss, 80ms RTT | 0.58 Mbps / 1.14x | 84.73 Mbps / 1.14x | 63.79 Mbps / 2.53x | 0.75x |
+| 100 Mbps cap, 20% loss, 80ms RTT | 0.32 Mbps / 1.35x | 52.02 Mbps / 1.27x | 53.16 Mbps / 2.54x | 1.02x |
+| 50 Mbps cap, 30% loss, 80ms RTT | 0.15 Mbps / 1.78x | 15.20 Mbps / 1.43x | 24.59 Mbps / 3.05x | 1.62x |
 
 ---
 

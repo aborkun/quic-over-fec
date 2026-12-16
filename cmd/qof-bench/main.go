@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
 // Command qof-bench runs repeatable, in-process loopback benchmarks comparing
-// plain quic-go (NewReno) against quic-over-fec (Dual-Lane Cauchy MDS FEC +
-// HARQ + BBR) through github.com/aborkun/netem-udp.
+// plain quic-go (NewReno), patched quic-go (BBR without FEC), and quic-over-fec
+// (BBR + Dual-Lane Cauchy MDS FEC + HARQ) through github.com/aborkun/netem-udp.
 package main
 
 import (
@@ -209,25 +209,27 @@ func ttfbProfiles(qd time.Duration) []profile {
 func runBulkSuite(title string, profiles []profile, opts benchOpts) {
 	fmt.Printf("### %s (dur=%s, streams=%d, paths=%d, seed=%d)\n\n",
 		title, opts.dur, opts.streams, opts.paths, opts.seed)
-	fmt.Println("| Profile | Plain quic-go (Mbps / Wire Overhead) | quic-over-fec (Mbps / Wire Overhead) | Speedup |")
-	fmt.Println("| --- | ---: | ---: | ---: |")
+	fmt.Println("| Profile | Plain quic-go (NewReno) | quic-go (BBR, no FEC) | quic-over-fec (BBR + FEC) | vs BBR |")
+	fmt.Println("| --- | ---: | ---: | ---: | ---: |")
 	for _, p := range profiles {
-		plain := benchPlainBulk(p, opts)
+		reno := benchDirectBulk(p, opts, false)
+		bbr := benchDirectBulk(p, opts, true)
 		qof := benchQOFBulk(p, opts)
-		fmt.Printf("| %s | %s | %s | %s |\n",
-			p.Name, formatBulk(plain), formatBulk(qof), formatSpeedup(plain, qof))
+		fmt.Printf("| %s | %s | %s | %s | %s |\n",
+			p.Name, formatBulk(reno), formatBulk(bbr), formatBulk(qof), formatSpeedup(bbr, qof))
 	}
 }
 
 func runTTFBSuite(title string, profiles []profile, opts benchOpts) {
 	fmt.Printf("### %s (paths=%d, seed=%d)\n\n", title, opts.paths, opts.seed)
-	fmt.Println("| Profile | Plain quic-go (p50 / p90) | quic-over-fec (p50 / p90) | p90 Speedup |")
-	fmt.Println("| --- | ---: | ---: | ---: |")
+	fmt.Println("| Profile | Plain quic-go (NewReno) | quic-go (BBR, no FEC) | quic-over-fec (BBR + FEC) | p90 vs BBR |")
+	fmt.Println("| --- | ---: | ---: | ---: | ---: |")
 	for _, p := range profiles {
-		plain := benchPlainTTFB(p, opts)
+		reno := benchDirectTTFB(p, opts, false)
+		bbr := benchDirectTTFB(p, opts, true)
 		qof := benchQOFTTFB(p, opts)
-		fmt.Printf("| %s | %s | %s | %s |\n",
-			p.Name, formatTTFB(plain), formatTTFB(qof), formatTTFBSpeedup(plain, qof))
+		fmt.Printf("| %s | %s | %s | %s | %s |\n",
+			p.Name, formatTTFB(reno), formatTTFB(bbr), formatTTFB(qof), formatTTFBSpeedup(bbr, qof))
 	}
 }
 
@@ -519,12 +521,12 @@ func percentile(sorted []time.Duration, p float64) time.Duration {
 	return sorted[idx]
 }
 
-// ---- Plain quic-go (NewReno) runner ----------------------------------------
+// ---- Direct quic-go (NewReno / BBR without FEC) runner ---------------------
 
-func plainQuicConfig() *quic.Config {
+func directQuicConfig(useBBR bool) *quic.Config {
 	return &quic.Config{
-		UseBBR:                         false,
-		PacketThreshold:                0, // RFC 9002 default (3)
+		UseBBR:                         useBBR,
+		PacketThreshold:                0, // RFC 9002 default (3): optimal when no FEC reorders recoveries
 		InitialPacketSize:              1350,
 		DisablePathMTUDiscovery:        true,
 		MaxIncomingStreams:             1024,
@@ -538,7 +540,7 @@ func plainQuicConfig() *quic.Config {
 	}
 }
 
-func startPlainServer(ctx context.Context) (addr string, closeFn func(), err error) {
+func startDirectServer(ctx context.Context, useBBR bool) (addr string, closeFn func(), err error) {
 	tlsCfg, err := makeSelfSignedTLS(plainALPN)
 	if err != nil {
 		return "", nil, err
@@ -548,7 +550,7 @@ func startPlainServer(ctx context.Context) (addr string, closeFn func(), err err
 		return "", nil, err
 	}
 	qt := &quic.Transport{Conn: udpConn}
-	ql, err := qt.Listen(tlsCfg, plainQuicConfig())
+	ql, err := qt.Listen(tlsCfg, directQuicConfig(useBBR))
 	if err != nil {
 		_ = qt.Close()
 		_ = udpConn.Close()
@@ -591,7 +593,7 @@ func startPlainServer(ctx context.Context) (addr string, closeFn func(), err err
 	}, nil
 }
 
-func dialPlain(ctx context.Context, target string) (*quic.Conn, func(), error) {
+func dialDirect(ctx context.Context, target string, useBBR bool) (*quic.Conn, func(), error) {
 	udpConn, err := relay.ListenUDP("127.0.0.1:0", false)
 	if err != nil {
 		return nil, nil, err
@@ -602,7 +604,7 @@ func dialPlain(ctx context.Context, target string) (*quic.Conn, func(), error) {
 		NextProtos:         []string{plainALPN},
 		MinVersion:         tls.VersionTLS13,
 	}
-	qc, err := qt.Dial(ctx, mustResolveUDP(target), tlsCfg, plainQuicConfig())
+	qc, err := qt.Dial(ctx, mustResolveUDP(target), tlsCfg, directQuicConfig(useBBR))
 	if err != nil {
 		_ = qt.Close()
 		_ = udpConn.Close()
@@ -615,11 +617,11 @@ func dialPlain(ctx context.Context, target string) (*quic.Conn, func(), error) {
 	}, nil
 }
 
-func benchPlainBulk(p profile, opts benchOpts) bulkResult {
+func benchDirectBulk(p profile, opts benchOpts, useBBR bool) bulkResult {
 	ctx, cancel := context.WithTimeout(context.Background(), opts.dur+25*time.Second)
 	defer cancel()
 
-	srvAddr, closeSrv, err := startPlainServer(ctx)
+	srvAddr, closeSrv, err := startDirectServer(ctx, useBBR)
 	if err != nil {
 		return bulkResult{Err: err}
 	}
@@ -632,7 +634,7 @@ func benchPlainBulk(p profile, opts benchOpts) bulkResult {
 	defer em.Close()
 
 	dialCtx, dialCancel := context.WithTimeout(ctx, 12*time.Second)
-	qc, closeCli, err := dialPlain(dialCtx, em.Addr().String())
+	qc, closeCli, err := dialDirect(dialCtx, em.Addr().String(), useBBR)
 	dialCancel()
 	if err != nil {
 		return bulkResult{Err: err}
@@ -642,11 +644,11 @@ func benchPlainBulk(p profile, opts benchOpts) bulkResult {
 	return measureBulk(ctx, qc, em, opts.dur, opts.streams)
 }
 
-func benchPlainTTFB(p profile, opts benchOpts) ttfbResult {
+func benchDirectTTFB(p profile, opts benchOpts, useBBR bool) ttfbResult {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	srvAddr, closeSrv, err := startPlainServer(ctx)
+	srvAddr, closeSrv, err := startDirectServer(ctx, useBBR)
 	if err != nil {
 		return ttfbResult{Err: err}
 	}
@@ -659,7 +661,7 @@ func benchPlainTTFB(p profile, opts benchOpts) ttfbResult {
 	defer em.Close()
 
 	dialCtx, dialCancel := context.WithTimeout(ctx, 12*time.Second)
-	qc, closeCli, err := dialPlain(dialCtx, em.Addr().String())
+	qc, closeCli, err := dialDirect(dialCtx, em.Addr().String(), useBBR)
 	dialCancel()
 	if err != nil {
 		return ttfbResult{Err: err}
