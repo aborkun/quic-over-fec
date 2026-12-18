@@ -1,7 +1,5 @@
-github.com/aborkun/netem-udp v0.0.0-20261215162510-f7c5040c3700 h1:r0uNgXudZjRs4FzcbtYfSWJi7nquvq/4lMkB6xOq/no=
-github.com/aborkun/netem-udp v0.0.0-20261215162510-f7c5040c3700/go.mod h1:KYJXG+goPhBNRyjZCJvz0Ir4f9o6UEJzZRHBA+uvlwY=
-github.com/aborkun/netem-udp v0.0.0-20261216095714-4e1644efb7fb h1:Bz/jxddMZmu+EbRFvbXFTWnYkV4jvTaotZLEkTXLPnQ=
-github.com/aborkun/netem-udp v0.0.0-20261216095714-4e1644efb7fb/go.mod h1:KYJXG+goPhBNRyjZCJvz0Ir4f9o6UEJzZRHBA+uvlwY=
+github.com/aborkun/netem-udp v0.0.0-20261218011015-2634c6616de9 h1:rKYa5l+MLiBnvtHkJJTRSAKHjx5YuZM3DGiuCd3FvBA=
+github.com/aborkun/netem-udp v0.0.0-20261218011015-2634c6616de9/go.mod h1:KYJXG+goPhBNRyjZCJvz0Ir4f9o6UEJzZRHBA+uvlwY=
 github.com/quic-go/go-ossfuzz-seeds v0.1.0 h1:APacT+iIaNF6fd8AGEiN3bT/Jtkd2jz4v4TzM7MFjy0=
 github.com/quic-go/go-ossfuzz-seeds v0.1.0/go.mod h1:3IOHRbJIc+L6YKMwfDtJAM9Vj9k0YY4muhuyUYk5tbk=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=

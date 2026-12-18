@@ -1345,6 +1345,9 @@ func (s *Server) fecLoops(ctx context.Context, ss *serverSession) {
 			ss.link.DrainPacedPooled(func(wb link.WireBatch) {
 				_ = s.writeBatchPooled(ss, wb, peer)
 			})
+			ss.link.FlushBulkTailPooled(func(wb link.WireBatch) {
+				_ = s.writeBatchPooled(ss, wb, peer)
+			})
 		case <-flush.C:
 			peer, _ := ss.snapshot()
 			if peer == nil {
@@ -2256,6 +2259,7 @@ func (c *Client) fecLoops(ctx context.Context) {
 			}
 			_ = writeWireBatch(tun, l.FlushHi())
 			_ = writeWireBatch(tun, l.DrainPaced())
+			_ = writeWireBatch(tun, l.FlushBulkTail())
 		case <-flush.C:
 			c.mu.Lock()
 			l, tun := c.link, c.tun

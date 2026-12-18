@@ -78,6 +78,14 @@ const (
 	paceSlices    = 4
 	paceMaxHold   = 8 * time.Millisecond
 	paceIdleDrain = 4 * time.Millisecond
+
+	// Adaptive end-of-burst bulk tail flush: seals an open partial bulk
+	// generation once bulk traffic goes quiet for tailTau (starting at 4ms),
+	// backing off up to 25ms if fresh bulk data follows too soon (sustained or
+	// slow steady streams) and halving back down after real quiet gaps.
+	bulkTailMinTau   = 4 * time.Millisecond
+	bulkTailMaxTau   = 25 * time.Millisecond
+	bulkTailEarlyGap = 60 * time.Millisecond
 )
 
 func highLossMaxR(maxGen int) int {
@@ -219,11 +227,14 @@ type Link struct {
 	pacedSrcCnt int
 	pacedAt     time.Time
 	lastBulkAt  time.Time
+	tailTau     time.Duration
+	tailFlushAt time.Time
 
 	// Fast-path atomic presence flags so high-frequency timer loops (4ms hiFlush /
-	// DrainPaced, 10ms ackLoop Received) skip mutex acquisition when idle.
+	// DrainPaced / FlushBulkTail, 10ms ackLoop Received) skip mutex acquisition when idle.
 	hiPending    atomic.Bool
 	pacedPending atomic.Bool
+	bulkPending  atomic.Bool
 	hasReceived  atomic.Bool
 
 	// Dual-lane FEC: high-priority lane (Lane H) uses hiLaneBit in gen IDs with
@@ -333,6 +344,7 @@ func (l *Link) EnableFEC(maxGen, redundancy int) {
 	l.targetMaxGen = maxGen
 	l.maxRedundancy = maxGen
 	l.redundancy = redundancy
+	l.tailTau = bulkTailMinTau
 	l.mu.Unlock()
 }
 
@@ -1567,6 +1579,73 @@ func (l *Link) DrainPacedPooled(emit func(WireBatch)) {
 	}
 }
 
+// FlushBulkTail seals an open partial bulk generation once bulk traffic has
+// been quiet for the adaptive end-of-burst window tailTau (4ms..25ms). Intended
+// to run on the fast (4ms) flush tick so trailing packets of medium responses
+// and persistent-stream RPCs recover in ~1 RTT without waiting for the slower
+// bulk FlushInterval.
+func (l *Link) FlushBulkTail() [][]byte {
+	return l.flushBulkTailInternal(false).Wires
+}
+
+// FlushBulkTailPooled is FlushBulkTail backed by pooled slabs, invoking emit
+// after releasing l.mu.
+func (l *Link) FlushBulkTailPooled(emit func(WireBatch)) {
+	if wb := l.flushBulkTailInternal(true); len(wb.Wires) > 0 {
+		emit(wb)
+	}
+}
+
+func (l *Link) flushBulkTailInternal(pooled bool) WireBatch {
+	if !l.bulkPending.Load() {
+		return WireBatch{}
+	}
+	l.pmu.RLock()
+	fecOn := l.fecOn
+	win := l.p.Win
+	l.pmu.RUnlock()
+	if !fecOn {
+		return WireBatch{}
+	}
+	l.mu.Lock()
+	if l.enc == nil || l.enc.Pending() == 0 {
+		l.bulkPending.Store(false)
+		l.mu.Unlock()
+		return WireBatch{}
+	}
+	if l.pacedPos < len(l.pacedMetas) {
+		l.mu.Unlock()
+		return WireBatch{}
+	}
+	tau := l.tailTau
+	if tau <= 0 {
+		tau = bulkTailMinTau
+	}
+	now := time.Now()
+	if now.Sub(l.lastBulkAt) < tau {
+		l.mu.Unlock()
+		return WireBatch{}
+	}
+	wb := l.closeAndDispatchInternalLocked(win, false, now, pooled)
+	l.tailFlushAt = now
+	l.mu.Unlock()
+	return wb
+}
+
+func (l *Link) noteBulkActivityLocked(now time.Time) {
+	l.lastBulkAt = now
+	if !l.tailFlushAt.IsZero() {
+		if now.Sub(l.tailFlushAt) < bulkTailEarlyGap {
+			if l.tailTau < bulkTailMaxTau {
+				l.tailTau = min(l.tailTau*2, bulkTailMaxTau)
+			}
+		} else if l.tailTau > bulkTailMinTau {
+			l.tailTau = max(l.tailTau/2, bulkTailMinTau)
+		}
+		l.tailFlushAt = time.Time{}
+	}
+}
+
 func (l *Link) popPacedLocked(n int, win sizing.Window) [][]byte {
 	return l.popPacedInternalLocked(n, win, false).Wires
 }
@@ -1611,7 +1690,8 @@ func (l *Link) onBulkSourceLocked(win sizing.Window, now time.Time) [][]byte {
 }
 
 func (l *Link) onBulkSourceInternalLocked(win sizing.Window, now time.Time, pooled bool) WireBatch {
-	l.lastBulkAt = now
+	l.noteBulkActivityLocked(now)
+	l.bulkPending.Store(true)
 	if l.pacedPos >= len(l.pacedMetas) {
 		return WireBatch{}
 	}
@@ -1635,26 +1715,33 @@ func (l *Link) onBulkSealLocked(win sizing.Window, now time.Time) [][]byte {
 }
 
 func (l *Link) onBulkSealInternalLocked(win sizing.Window, now time.Time, pooled bool) (prev, rep WireBatch) {
-	l.lastBulkAt = now
+	l.noteBulkActivityLocked(now)
 	prev = l.drainPacedInternalLocked(win, pooled)
 	rep = l.closeAndDispatchInternalLocked(win, l.paceRepairs, now, pooled)
 	return prev, rep
 }
 
 // bulkRedundancyLocked returns the repair count for a bulk generation of k
-// sources. Full generations emit l.redundancy unchanged; partial timer-flushed
-// generations (k < l.maxGen) are capped so a trailing 1-2 packet flush after a
-// high-throughput burst never sprays dozens of wasted repairs. Caller holds l.mu.
+// sources. Full generations emit l.redundancy unchanged; partial flushed
+// generations (k < l.maxGen) scale redundancy proportionally to k plus a small
+// tail margin so end-of-burst flushes stay protected without spraying full-block
+// repairs over a few trailing packets. Caller holds l.mu.
 func (l *Link) bulkRedundancyLocked(k int) int {
 	r := l.redundancy
 	if r <= 0 || k <= 0 || k >= l.maxGen {
 		return r
 	}
-	var capR int
+	var margin, capR int
 	if l.maxRedundancy > l.maxGen {
+		margin = 4
 		capR = 2*k + 4
 	} else {
+		margin = 2
 		capR = k + 2
+	}
+	scaled := (r*k+l.maxGen-1)/l.maxGen + margin
+	if scaled < r {
+		r = scaled
 	}
 	if r > capR {
 		return capR
@@ -1674,6 +1761,7 @@ func (l *Link) closeAndDispatchLocked(win sizing.Window, pace bool, now time.Tim
 
 func (l *Link) closeAndDispatchInternalLocked(win sizing.Window, pace bool, now time.Time, pooled bool) WireBatch {
 	k := l.enc.Pending()
+	l.bulkPending.Store(false)
 	symSize := l.bulkMaxSym
 	l.bulkMaxSym = 0
 	r := l.bulkRedundancyLocked(k)

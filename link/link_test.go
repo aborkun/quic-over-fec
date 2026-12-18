@@ -893,3 +893,80 @@ func TestLinkAutoGenStepUpDownAndStaleFECCFGHoldoff(t *testing.T) {
 		t.Fatalf("legacy peer should clamp MaxGen to 24 without AutoGen: autoGen=%v maxGen=%d", leg.autoGen, leg.MaxGen())
 	}
 }
+
+func TestLinkBulkTailFlushAndAdaptiveTau(t *testing.T) {
+	cli, srv := pair(t)
+	cli.EnableFEC(24, 8)
+	srv.EnableFEC(24, 8)
+
+	// Idle fast path: no pending bulk sources -> nil.
+	if ws := cli.FlushBulkTail(); len(ws) != 0 {
+		t.Fatalf("idle FlushBulkTail returned %d wires, want 0", len(ws))
+	}
+
+	// Send 6 bulk sources (< maxGen=24). Immediately calling FlushBulkTail before
+	// bulkTailMinTau must not seal the open generation.
+	var wires [][]byte
+	for i := 0; i < 6; i++ {
+		ws, err := cli.Encode([]byte("tail-burst-packet"))
+		if err != nil || len(ws) != 1 {
+			t.Fatalf("encode %d: ws=%d err=%v", i, len(ws), err)
+		}
+		wires = append(wires, ws...)
+	}
+	if early := cli.FlushBulkTail(); len(early) != 0 {
+		t.Fatalf("early FlushBulkTail returned %d wires, want 0", len(early))
+	}
+
+	// Wait past bulkTailMinTau (4ms): FlushBulkTail seals the partial generation
+	// with proportional redundancy ceil(8*6/24)+2 = 4 repairs instead of 8.
+	time.Sleep(bulkTailMinTau + 3*time.Millisecond)
+	repairs := cli.FlushBulkTail()
+	if len(repairs) != 4 {
+		t.Fatalf("FlushBulkTail (k=6, K=24, r=8) emitted %d repairs, want 4", len(repairs))
+	}
+	// Verify repairs actually reconstruct 2 dropped source packets on the receiver.
+	var got int
+	for _, w := range append(wires[2:], repairs...) {
+		evs, err := srv.Decode(w)
+		if err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		for _, ev := range evs {
+			if ev.Type == EventData {
+				got++
+			}
+		}
+	}
+	if got != 6 {
+		t.Fatalf("recovered %d/6 sources via bulk tail repairs", got)
+	}
+
+	// Resuming bulk traffic right after a tail flush (< bulkTailEarlyGap) must
+	// double tailTau (4ms -> 8ms) to avoid over-flushing sustained/steady streams.
+	if _, err := cli.Encode([]byte("continued-stream")); err != nil {
+		t.Fatal(err)
+	}
+	cli.mu.Lock()
+	gotTau := cli.tailTau
+	cli.mu.Unlock()
+	if gotTau != 2*bulkTailMinTau {
+		t.Fatalf("early resume tailTau = %v, want %v", gotTau, 2*bulkTailMinTau)
+	}
+
+	// After waiting past bulkTailEarlyGap following a tail flush, resuming halves tailTau back.
+	time.Sleep(2*bulkTailMinTau + 3*time.Millisecond)
+	if ws := cli.FlushBulkTail(); len(ws) == 0 {
+		t.Fatal("expected second FlushBulkTail after doubled tau")
+	}
+	time.Sleep(bulkTailEarlyGap + 5*time.Millisecond)
+	if _, err := cli.Encode([]byte("new-burst")); err != nil {
+		t.Fatal(err)
+	}
+	cli.mu.Lock()
+	gotTau = cli.tailTau
+	cli.mu.Unlock()
+	if gotTau != bulkTailMinTau {
+		t.Fatalf("post-quiet tailTau = %v, want %v", gotTau, bulkTailMinTau)
+	}
+}
