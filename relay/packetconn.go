@@ -131,8 +131,8 @@ func (c *chanPacketIO) readPooledPacketClass() (pooledPkt, uint8, error) {
 		return p, 0, nil
 	default:
 	}
-	timer := time.NewTimer(100 * time.Millisecond)
-	defer timer.Stop()
+	timer := getPktTimer(100 * time.Millisecond)
+	defer putPktTimer(timer)
 	select {
 	case p := <-c.hiTx:
 		return p, 1, nil

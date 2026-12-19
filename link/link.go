@@ -86,6 +86,17 @@ const (
 	bulkTailMinTau   = 4 * time.Millisecond
 	bulkTailMaxTau   = 25 * time.Millisecond
 	bulkTailEarlyGap = 60 * time.Millisecond
+
+	// Queue-aware FEC congestion gate: suppresses bulk FEC/HARQ amplification
+	// when the active egress path builds a standing bottleneck queue, breaking
+	// the FEC-BBR positive feedback loop while preserving protection on pure
+	// random-loss paths (where standing queue stays low).
+	queueGateEnterAbs = 15 * time.Millisecond  // min standing queue to consider congested
+	queueGateEnterRel = 0.20                   // or 20% of minRTT, whichever is larger
+	queueGateExitRel  = 0.10                   // hysteresis floor to leave congestion
+	queueGateEWMA     = 0.25                   // smoothing factor for per-ACK queue samples
+	queueGateStale    = 2 * time.Second        // clear congestion if ACKs stop arriving
+	queueGateMinClean = 500 * time.Millisecond // uncongested dwell before updating cleanRedundancy
 )
 
 func highLossMaxR(maxGen int) int {
@@ -179,8 +190,9 @@ type Link struct {
 	sess *crypto.Session
 	re   *frame.Reassembler
 
-	decodeMu sync.Mutex // decoder and reassembler are stateful single-consumer components
-	openBuf  []byte     // reusable plaintext scratch guarded by decodeMu
+	decodeMu  sync.Mutex            // decoder and reassembler are stateful single-consumer components
+	openBuf   []byte                // reusable plaintext scratch guarded by decodeMu
+	openNonce [crypto.NonceSize]byte // reusable AEAD nonce scratch guarded by decodeMu
 
 	pmu          sync.RWMutex
 	p            sizing.Params
@@ -189,6 +201,7 @@ type Link struct {
 	obfsOverhead int // extra wire bytes the outer obfuscation adds (0 if off)
 
 	mu             sync.Mutex
+	sealNonce      [crypto.NonceSize]byte // reusable AEAD nonce scratch guarded by mu
 	nextMsgID      uint16
 	enc            *fec.Encoder
 	dec            *fec.Decoder
@@ -247,6 +260,15 @@ type Link struct {
 
 	embedFEC  atomic.Bool  // adaptive repair-in-padding: auto-on when egress loss is high
 	egressPPM atomic.Int64 // the loss the peer last reported on our egress
+
+	// Queue-aware FEC congestion gate state (updated on ACK, read on bulk seal/HARQ).
+	queueGateMu     sync.Mutex
+	queueEWMA       time.Duration
+	queueGateAt     time.Time
+	queueCleanSince time.Time
+	queueCongested  atomic.Bool
+	cleanRedundancy int // last peer-requested redundancy observed with an uncongested queue
+	haveCleanRed    bool
 
 	// HARQ, off unless EnableHARQ. harqOn and harq are set before use; answered and
 	// harqTokens are guarded by mu, nacks by decodeMu.
@@ -705,6 +727,13 @@ func (l *Link) SetRedundancy(n int) {
 		l.genSwitchFloor = 0
 	}
 	l.redundancy = n
+	if l.egressQueueClean(now) {
+		l.cleanRedundancy = n
+		l.haveCleanRed = true
+	} else if !l.haveCleanRed || n < l.cleanRedundancy {
+		l.cleanRedundancy = n
+		l.haveCleanRed = true
+	}
 	l.mu.Unlock()
 }
 
@@ -882,6 +911,19 @@ func (l *Link) sealInPlaceAt(buf []byte, plainLen int, now time.Time) []byte {
 	return wire
 }
 
+// sealInPlaceLocked is sealInPlaceAt when caller holds l.mu, reusing l.sealNonce
+// so the 12-byte AEAD nonce does not escape to the heap per packet.
+func (l *Link) sealInPlaceLocked(buf []byte, plainLen int, now time.Time) []byte {
+	path := l.ps.pick()
+	isAck := plainLen > 0 && frame.Type(buf[crypto.HeaderLen]) == frame.TypeAck
+	wire := l.sess.SealPathInPlaceWithNonce(buf, path, plainLen, &l.sealNonce)
+	l.paths[path].est.OnSend(binary.BigEndian.Uint64(wire[4:12]), len(wire), now)
+	if !isAck {
+		l.ps.noteSend(path, now)
+	}
+	return wire
+}
+
 // MinRTT and BtlBw expose the path estimates (for the scorecard / CC pacer).
 // Over the paths that carry the traffic: the shortest round trip of any, and
 // the sum of their rates.
@@ -1013,7 +1055,7 @@ func (l *Link) EncodeClass(app []byte, class uint8) ([][]byte, error) {
 		if class != 0 && l.dualLane && l.hiEnc != nil {
 			gen, idx := l.hiEnc.AddSource(inner)
 			frame.WriteFecDataHdr(buf[crypto.HeaderLen:crypto.HeaderLen+frame.FecDataHdr], gen|hiLaneBit, uint16(idx))
-			first := l.sealInPlaceAt(buf, plainLen, now)
+			first := l.sealInPlaceLocked(buf, plainLen, now)
 			if l.hiEnc.Pending() < l.hiMaxGen {
 				l.hiPending.Store(true)
 				l.mu.Unlock()
@@ -1035,7 +1077,7 @@ func (l *Link) EncodeClass(app []byte, class uint8) ([][]byte, error) {
 			first = w
 		} else {
 			frame.WriteFecDataHdr(buf[crypto.HeaderLen:crypto.HeaderLen+frame.FecDataHdr], gen, uint16(idx))
-			first = l.sealInPlaceAt(buf, plainLen, now)
+			first = l.sealInPlaceLocked(buf, plainLen, now)
 		}
 		if l.enc.Pending() < l.maxGen {
 			extra := l.onBulkSourceLocked(p.Win, now)
@@ -1243,7 +1285,7 @@ func (l *Link) EncodeClassBatchPooled(apps [][]byte, class uint8, emit func(Wire
 		if useHi {
 			gen, idx := l.hiEnc.AddSource(inner)
 			frame.WriteFecDataHdr(slot[crypto.HeaderLen:crypto.HeaderLen+frame.FecDataHdr], gen|hiLaneBit, uint16(idx))
-			srcWires[i] = l.sealInPlaceAt(slot, plainLen, now)
+			srcWires[i] = l.sealInPlaceLocked(slot, plainLen, now)
 			if l.hiEnc.Pending() < l.hiMaxGen {
 				l.hiPending.Store(true)
 			} else {
@@ -1261,7 +1303,7 @@ func (l *Link) EncodeClassBatchPooled(apps [][]byte, class uint8, emit func(Wire
 			l.bulkMaxSym = symLen
 		}
 		frame.WriteFecDataHdr(slot[crypto.HeaderLen:crypto.HeaderLen+frame.FecDataHdr], gen, uint16(idx))
-		srcWires[i] = l.sealInPlaceAt(slot, plainLen, now)
+		srcWires[i] = l.sealInPlaceLocked(slot, plainLen, now)
 		if l.enc.Pending() < l.maxGen {
 			extra := l.onBulkSourceInternalLocked(p.Win, now, true)
 			if len(extra.Wires) > 0 {
@@ -1721,13 +1763,90 @@ func (l *Link) onBulkSealInternalLocked(win sizing.Window, now time.Time, pooled
 	return prev, rep
 }
 
+// updateQueueGate tracks the smoothed one-way egress queueing delay on the
+// active path and latches queueCongested with hysteresis when a standing
+// bottleneck queue forms (distinguishing queue tail-drop from random loss).
+func (l *Link) updateQueueGate(queue, minRTT time.Duration, now time.Time) {
+	if minRTT <= 0 {
+		return
+	}
+	if queue < 0 {
+		queue = 0
+	}
+	enter := max(queueGateEnterAbs, time.Duration(queueGateEnterRel*float64(minRTT)))
+	exit := max(queueGateEnterAbs/2, time.Duration(queueGateExitRel*float64(minRTT)))
+
+	l.queueGateMu.Lock()
+	if l.queueGateAt.IsZero() || now.Sub(l.queueGateAt) > queueGateStale {
+		l.queueEWMA = queue
+	} else {
+		l.queueEWMA = time.Duration((1-queueGateEWMA)*float64(l.queueEWMA) + queueGateEWMA*float64(queue))
+	}
+	l.queueGateAt = now
+	q := l.queueEWMA
+	if l.queueCongested.Load() {
+		if q <= exit {
+			l.queueCongested.Store(false)
+			l.queueCleanSince = now
+		}
+	} else if q >= enter {
+		l.queueCongested.Store(true)
+		l.queueCleanSince = time.Time{}
+	} else if l.queueCleanSince.IsZero() {
+		l.queueCleanSince = now
+	}
+	l.queueGateMu.Unlock()
+}
+
+func (l *Link) egressQueueCongested(now time.Time) bool {
+	if !l.queueCongested.Load() {
+		return false
+	}
+	l.queueGateMu.Lock()
+	stale := l.queueGateAt.IsZero() || now.Sub(l.queueGateAt) > queueGateStale
+	l.queueGateMu.Unlock()
+	if stale {
+		l.queueCongested.Store(false)
+		return false
+	}
+	return true
+}
+
+// egressQueueClean reports whether the egress path has been uncongested long
+// enough that the peer's FECCFG loss sample reflects pure random loss rather
+// than a recently drained congestion queue.
+func (l *Link) egressQueueClean(now time.Time) bool {
+	if l.egressQueueCongested(now) {
+		return false
+	}
+	l.queueGateMu.Lock()
+	defer l.queueGateMu.Unlock()
+	if l.queueGateAt.IsZero() || now.Sub(l.queueGateAt) > queueGateStale {
+		return true
+	}
+	return !l.queueCleanSince.IsZero() && now.Sub(l.queueCleanSince) >= queueGateMinClean
+}
+
 // bulkRedundancyLocked returns the repair count for a bulk generation of k
 // sources. Full generations emit l.redundancy unchanged; partial flushed
 // generations (k < l.maxGen) scale redundancy proportionally to k plus a small
 // tail margin so end-of-burst flushes stay protected without spraying full-block
-// repairs over a few trailing packets. Caller holds l.mu.
-func (l *Link) bulkRedundancyLocked(k int) int {
+// repairs over a few trailing packets. When the egress path is standing-queue
+// congested, bulk redundancy is capped to the pre-congestion baseline (and
+// trimmed slightly when the queue persists) so tail-drop losses are not
+// amplified into FEC-BBR positive feedback.
+// Caller holds l.mu.
+func (l *Link) bulkRedundancyLocked(k int, now time.Time) int {
 	r := l.redundancy
+	if l.egressQueueCongested(now) {
+		capCong := 1
+		if l.haveCleanRed && l.cleanRedundancy > capCong {
+			capCong = l.cleanRedundancy
+		}
+		if r > capCong {
+			r = capCong
+		}
+	}
 	if r <= 0 || k <= 0 || k >= l.maxGen {
 		return r
 	}
@@ -1764,7 +1883,7 @@ func (l *Link) closeAndDispatchInternalLocked(win sizing.Window, pace bool, now 
 	l.bulkPending.Store(false)
 	symSize := l.bulkMaxSym
 	l.bulkMaxSym = 0
-	r := l.bulkRedundancyLocked(k)
+	r := l.bulkRedundancyLocked(k, now)
 	embed := l.embedFEC.Load() && win.Hi > 0
 	if embed {
 		// Only queue repairs for FECDATAR embedding if they can plausibly fit
@@ -1876,7 +1995,7 @@ func (l *Link) sealRepairsSlabInternalLocked(metas []fec.RepairMeta, coded [][]b
 	for i, m := range metas {
 		slot := slab[i*wireLen : (i+1)*wireLen : (i+1)*wireLen]
 		frame.WriteFecRepair(slot[crypto.HeaderLen:crypto.HeaderLen+padTo], m.Gen|genMask, m.K, m.E, m.Seed, coded[i], padTo)
-		out[i] = l.sealInPlaceAt(slot, padTo, now)
+		out[i] = l.sealInPlaceLocked(slot, padTo, now)
 	}
 	return WireBatch{Wires: out, Lease: lease}
 }
@@ -1927,7 +2046,7 @@ func (l *Link) sealRepairLocked(it repairItem, win sizing.Window) []byte {
 	wireLen := crypto.Overhead + padTo
 	buf := make([]byte, wireLen)
 	frame.WriteFecRepair(buf[crypto.HeaderLen:crypto.HeaderLen+padTo], it.gen, it.k, it.e, it.seed, it.coded, padTo)
-	return l.sealInPlaceAt(buf, padTo, time.Now())
+	return l.sealInPlaceLocked(buf, padTo, time.Now())
 }
 
 // EncodeProbe seals a PROBE padded so that, after the outer obfuscation layer
@@ -2126,7 +2245,7 @@ func (l *Link) answerNackInternal(entries []frame.NackEntry, pooled bool, emit f
 	var outArr [8]WireBatch
 	out := outArr[:0]
 	l.mu.Lock()
-	if !l.harqOn {
+	if !l.harqOn || l.egressQueueCongested(time.Now()) {
 		l.mu.Unlock()
 		return
 	}
@@ -2331,14 +2450,35 @@ func (l *Link) Decode(wire []byte) ([]Event, error) {
 
 // DecodeOn is Decode that also says which path the datagram came on.
 func (l *Link) DecodeOn(wire []byte) ([]Event, uint8, error) {
-	evs, pk, err := l.decode(wire)
+	var evs []Event
+	pk, err := l.decodeInto(wire, true, func(ev Event) {
+		evs = append(evs, ev)
+	})
 	return evs, pk.Path, err
 }
 
-func (l *Link) decode(wire []byte) ([]Event, crypto.Packet, error) {
+// DecodeBorrowed authenticates one wire datagram and invokes emit synchronously
+// for each resulting event without allocating an event slice or copying
+// EventData payloads. EventData.Data may alias decoder scratch storage and is
+// valid only for the duration of the emit call; callers that retain payload
+// bytes beyond emit must copy them. emit must not call back into Link methods
+// that acquire decodeMu.
+func (l *Link) DecodeBorrowed(wire []byte, emit func(Event)) error {
+	_, err := l.DecodeOnBorrowed(wire, emit)
+	return err
+}
+
+// DecodeOnBorrowed is DecodeBorrowed that also reports which path the datagram
+// arrived on.
+func (l *Link) DecodeOnBorrowed(wire []byte, emit func(Event)) (uint8, error) {
+	pk, err := l.decodeInto(wire, false, emit)
+	return pk.Path, err
+}
+
+func (l *Link) decodeInto(wire []byte, copyData bool, emit func(Event)) (crypto.Packet, error) {
 	l.decodeMu.Lock()
 	defer l.decodeMu.Unlock()
-	pl, pk, err := l.sess.OpenPacketInto(l.openBuf[:0], wire)
+	pl, pk, err := l.sess.OpenPacketIntoWithNonce(l.openBuf[:0], wire, &l.openNonce)
 	if err != nil {
 		if errors.Is(err, crypto.ErrReplay) {
 			// Refused by the anti-replay window after authenticating. A too-old
@@ -2347,7 +2487,7 @@ func (l *Link) decode(wire []byte) ([]Event, crypto.Packet, error) {
 			// the code, so it must not hide inside the channel-loss figure.
 			l.diag.Replay(errors.Is(err, crypto.ErrReplayTooOld))
 		}
-		return nil, pk, err
+		return pk, err
 	}
 	if cap(pl) <= 4096 {
 		l.openBuf = pl
@@ -2358,13 +2498,13 @@ func (l *Link) decode(wire []byte) ([]Event, crypto.Packet, error) {
 		// the first keys carry and the first keys are all that carry them.
 		isKEM := perr == nil && f.Type == frame.TypeKEM
 		if isKEM != !pk.Upgraded {
-			return nil, pk, ErrFirstKeys
+			return pk, ErrFirstKeys
 		}
 		if isKEM {
 			if reply := l.pqHandle(f); len(reply) > 0 {
-				return []Event{{Type: EventReply, Reply: reply}}, pk, nil
+				emit(Event{Type: EventReply, Reply: reply})
 			}
-			return nil, pk, nil
+			return pk, nil
 		}
 		l.pq.confirm()
 	}
@@ -2400,39 +2540,38 @@ func (l *Link) decode(wire []byte) ([]Event, crypto.Packet, error) {
 		l.diag.Wire(ctr)
 	}
 	if perr != nil {
-		return nil, pk, perr
+		return pk, perr
 	}
-	return l.route(f), pk, nil
+	l.routeInto(f, copyData, emit)
+	return pk, nil
 }
 
-func (l *Link) route(f frame.Frame) []Event {
+func (l *Link) routeInto(f frame.Frame, copyData bool, emit func(Event)) {
 	switch f.Type {
 	case frame.TypeData, frame.TypeFrag:
-		evs := l.routeData(f)
-		l.count(evs, false)
-		return evs
+		l.routeDataInto(f, copyData, false, emit)
 	case frame.TypeProbeReq:
-		return []Event{{Type: EventProbeReq, Gen: f.Gen, Specs: f.Specs}}
+		emit(Event{Type: EventProbeReq, Gen: f.Gen, Specs: f.Specs})
 	case frame.TypeProbe:
-		return []Event{{Type: EventProbe, Gen: f.Gen, ProbeSize: int(f.ProbeSize)}}
+		emit(Event{Type: EventProbe, Gen: f.Gen, ProbeSize: int(f.ProbeSize)})
 	case frame.TypeShapeCfg:
-		return []Event{{Type: EventShapeCfg, Win: sizing.Window{Lo: int(f.WinLo), Hi: int(f.WinHi)}, MaxWire: int(f.MaxWire)}}
+		emit(Event{Type: EventShapeCfg, Win: sizing.Window{Lo: int(f.WinLo), Hi: int(f.WinHi)}, MaxWire: int(f.MaxWire)})
 	case frame.TypeFecCfg:
 		l.peerHARQ.Store(f.FecFlags&frame.FecCfgHARQ != 0)
-		return []Event{{Type: EventFecCfg, Redundancy: int(f.Redundancy), LossPPM: lossQ16ToPPM(f.FecLossQ16)}}
+		emit(Event{Type: EventFecCfg, Redundancy: int(f.Redundancy), LossPPM: lossQ16ToPPM(f.FecLossQ16)})
 	case frame.TypeNack:
-		return []Event{{Type: EventNack, Nacks: f.Nacks}}
+		emit(Event{Type: EventNack, Nacks: f.Nacks})
 	case frame.TypeStatus:
-		return []Event{{Type: EventStatus, Status: HopStatus{
+		emit(Event{Type: EventStatus, Status: HopStatus{
 			Hop:    int(f.Hop),
 			MinRTT: time.Duration(f.MinRTTms) * time.Millisecond,
 			Loss:   float64(f.LossQ16) / 65535,
 			BtlBw:  float64(f.BtlBwKbps) * 1000 / 8,
 			Win:    sizing.Window{Lo: int(f.WinLo), Hi: int(f.WinHi)},
-		}}}
+		}})
 	case frame.TypeAck:
 		if f.Ack.Path >= crypto.MaxPaths {
-			return nil
+			return
 		}
 		now := time.Now()
 		p := l.paths[f.Ack.Path]
@@ -2447,76 +2586,96 @@ func (l *Link) route(f frame.Frame) []Event {
 			// The controller is given the path's shortest round trip plus the queue
 			// on the way out, and nothing of the way back.
 			minRTT := p.est.MinRTT()
+			l.updateQueueGate(sample.Queue, minRTT, now)
 			l.ccmu.Lock()
 			p.copa.Step(minRTT+sample.Queue, minRTT, now)
 			p.copa.SetBtlBw(p.est.BtlBw())
 			l.ccmu.Unlock()
 		}
 		l.pathAcked(f.Ack.Path, now)
-		return nil
 	case frame.TypeKeepalive:
-		return []Event{{Type: EventKeepalive}}
+		emit(Event{Type: EventKeepalive})
 	case frame.TypeFecData:
 		l.diag.GenSeen(f.FecGen)
 		if l.dec == nil {
-			evs := l.routeInner(f.Data)
-			l.count(evs, false)
-			return evs
+			l.routeInnerInto(f.Data, copyData, false, emit)
+			return
 		}
 		if int(f.FecIdx) >= fec.MaxGenK {
-			return nil
+			return
 		}
 		dec, gen := l.decoderForLocked(f.FecGen)
-		var evs []Event
 		for _, r := range dec.AddSourceBorrowed(gen, int(f.FecIdx), f.Data) {
-			e := l.routeInner(r.Payload)
-			l.count(e, r.Reconstructed)
-			evs = append(evs, e...)
+			l.routeInnerInto(r.Payload, copyData, r.Reconstructed, emit)
 		}
-		return evs
 	case frame.TypeFecRepair:
 		l.diag.GenSeen(f.FecGen)
 		if l.dec == nil {
-			return nil
+			return
 		}
 		if int(f.FecK) > fec.MaxGenK {
-			return nil
+			return
 		}
 		dec, gen := l.decoderForLocked(f.FecGen)
-		var evs []Event
 		for _, r := range dec.AddRepairBorrowed(fec.RepairMeta{Gen: gen, K: f.FecK, E: f.FecE, Seed: f.FecSeed}, f.Data) {
-			e := l.routeInner(r.Payload)
-			l.count(e, r.Reconstructed)
-			evs = append(evs, e...)
+			l.routeInnerInto(r.Payload, copyData, r.Reconstructed, emit)
 		}
-		return evs
 	case frame.TypeFecDataR:
 		l.diag.GenSeen(f.FecGen)
 		if l.dec == nil { // FEC off: still deliver the carried source
-			evs := l.routeInner(f.Data)
-			l.count(evs, false)
-			return evs
+			l.routeInnerInto(f.Data, copyData, false, emit)
+			return
 		}
 		if int(f.FecIdx) >= fec.MaxGenK || int(f.FecK) > fec.MaxGenK {
-			return nil
+			return
 		}
 		decSrc, genSrc := l.decoderForLocked(f.FecGen)
-		var evs []Event
 		for _, r := range decSrc.AddSourceBorrowed(genSrc, int(f.FecIdx), f.Data) {
-			e := l.routeInner(r.Payload)
-			l.count(e, r.Reconstructed)
-			evs = append(evs, e...)
+			l.routeInnerInto(r.Payload, copyData, r.Reconstructed, emit)
 		}
 		decRep, genRep := l.decoderForLocked(f.FecRGen)
 		for _, r := range decRep.AddRepairBorrowed(fec.RepairMeta{Gen: genRep, K: f.FecK, E: f.FecE, Seed: f.FecSeed}, f.Repair) {
-			e := l.routeInner(r.Payload)
-			l.count(e, r.Reconstructed)
-			evs = append(evs, e...)
+			l.routeInnerInto(r.Payload, copyData, r.Reconstructed, emit)
 		}
-		return evs
-	default:
-		return nil
 	}
+}
+
+func (l *Link) routeDataInto(f frame.Frame, copyData, reconstructed bool, emit func(Event)) {
+	switch f.Type {
+	case frame.TypeData:
+		l.diag.App(f.Seq)
+		l.nDelivered.Add(1)
+		if reconstructed {
+			l.nRecovered.Add(1)
+		}
+		data := f.Data
+		if copyData {
+			data = append([]byte(nil), f.Data...)
+		}
+		emit(Event{Type: EventData, Data: data, Seq: f.Seq, Ordered: true})
+	case frame.TypeFrag:
+		if msg, done := l.re.Push(f); done {
+			l.diag.App(f.Seq)
+			l.nDelivered.Add(1)
+			if reconstructed {
+				l.nRecovered.Add(1)
+			}
+			emit(Event{Type: EventData, Data: msg, Seq: f.Seq, Ordered: true})
+			return
+		}
+		// A fragment that did not complete its datagram: remember it, so if this
+		// datagram never arrives the diagnosis can say it was a split one undone
+		// by a missing piece rather than a datagram lost whole.
+		l.diag.Frag(f.Seq)
+	}
+}
+
+func (l *Link) routeInnerInto(inner []byte, copyData, reconstructed bool, emit func(Event)) {
+	f, err := frame.Parse(inner)
+	if err != nil {
+		return
+	}
+	l.routeDataInto(f, copyData, reconstructed, emit)
 }
 
 // decoderForLocked selects the bulk or high-priority FEC decoder by hiLaneBit
@@ -2530,18 +2689,6 @@ func (l *Link) decoderForLocked(gen uint32) (*fec.Decoder, uint32) {
 		return l.hiDec, gen &^ hiLaneBit
 	}
 	return l.dec, gen
-}
-
-// count tallies delivered application datagrams (and FEC-reconstructed ones).
-func (l *Link) count(evs []Event, reconstructed bool) {
-	for _, ev := range evs {
-		if ev.Type == EventData {
-			l.nDelivered.Add(1)
-			if reconstructed {
-				l.nRecovered.Add(1)
-			}
-		}
-	}
 }
 
 // PacingRate is the egress byte rate the controller wants, or 0 ("no limit")
@@ -2564,34 +2711,6 @@ func (l *Link) PacingRate() float64 {
 func (l *Link) LastRTT() time.Duration { return l.activeStates()[0].est.LastRTT() }
 func (l *Link) Delivery() (delivered, recovered uint64) {
 	return l.nDelivered.Load(), l.nRecovered.Load()
-}
-
-// routeData delivers a (non-FEC) DATA, or reassembles a FRAG.
-func (l *Link) routeData(f frame.Frame) []Event {
-	switch f.Type {
-	case frame.TypeData:
-		l.diag.App(f.Seq)
-		return []Event{{Type: EventData, Data: append([]byte(nil), f.Data...), Seq: f.Seq, Ordered: true}}
-	case frame.TypeFrag:
-		if msg, done := l.re.Push(f); done {
-			l.diag.App(f.Seq)
-			return []Event{{Type: EventData, Data: msg, Seq: f.Seq, Ordered: true}}
-		}
-		// A fragment that did not complete its datagram: remember it, so if this
-		// datagram never arrives the diagnosis can say it was a split one undone
-		// by a missing piece rather than a datagram lost whole.
-		l.diag.Frag(f.Seq)
-	}
-	return nil
-}
-
-// routeInner parses an inner frame recovered/received via FEC and routes it.
-func (l *Link) routeInner(inner []byte) []Event {
-	f, err := frame.Parse(inner)
-	if err != nil {
-		return nil
-	}
-	return l.routeData(f)
 }
 
 // Keepalive returns a sealed keepalive datagram, sized below the window.

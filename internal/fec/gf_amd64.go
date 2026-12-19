@@ -6,6 +6,8 @@ package fec
 
 import "golang.org/x/sys/cpu"
 
+const pureGoKernel = false
+
 // x/sys/cpu v0.50 only reports HasAVX512GFNI on AVX-512 machines. Check
 // CPUID for the VEX form separately, after checking OS support for YMM.
 var (

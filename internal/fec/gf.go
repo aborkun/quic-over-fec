@@ -12,6 +12,8 @@
 // field as Reed-Solomon. Scalar and vector products use the same field tables.
 package fec
 
+import "encoding/binary"
+
 var (
 	products = multiplicationTable() // one lookup per byte in a scalar multiply-add
 	inverse  [256]byte
@@ -61,7 +63,7 @@ func ginv(a byte) byte { return inverse[a] }
 // addMul XORs c*src into dst. A short source is implicitly zero-extended.
 // The slices may be identical (scale), so no two blocks may overlap.
 func addMul(dst, src []byte, c byte) {
-	if c == 0 {
+	if c == 0 || len(src) == 0 {
 		return
 	}
 	dst = dst[:len(src)]
@@ -69,9 +71,26 @@ func addMul(dst, src []byte, c byte) {
 		src = src[n:]
 		dst = dst[n:]
 	}
+	if len(src) == 0 {
+		return
+	}
+	if c == 1 {
+		xorBytes(dst, src)
+		return
+	}
 	row := &products[c]
 	for i, v := range src {
 		dst[i] ^= row[v]
+	}
+}
+
+func xorBytes(dst, src []byte) {
+	i := 0
+	for ; i+8 <= len(src); i += 8 {
+		binary.LittleEndian.PutUint64(dst[i:], binary.LittleEndian.Uint64(dst[i:])^binary.LittleEndian.Uint64(src[i:]))
+	}
+	for ; i < len(src); i++ {
+		dst[i] ^= src[i]
 	}
 }
 
@@ -83,10 +102,32 @@ func addMul4(d0, d1, d2, d3, src []byte, a, b, c, d byte) {
 		addMul4Blocks(&d0[0], &d1[0], &d2[0], &d3[0], &src[0], n, a, b, c, d) {
 		return
 	}
+	if pureGoKernel && n > 0 && n <= len(d0) && n <= len(d1) && n <= len(d2) && n <= len(d3) &&
+		a != 0 && b != 0 && c != 0 && d != 0 {
+		addMul4FusedLUT(d0[:n], d1[:n], d2[:n], d3[:n], src, a, b, c, d)
+		return
+	}
 	addMul(d0, src, a)
 	addMul(d1, src, b)
 	addMul(d2, src, c)
 	addMul(d3, src, d)
+}
+
+// addMul4FusedLUT fuses four pure-Go GF(256) multiply-accumulates into a single
+// pass over src so each source byte is loaded once and bounds checks are hoisted.
+func addMul4FusedLUT(d0, d1, d2, d3, src []byte, a, b, c, d byte) {
+	ra, rb, rc, rd := &products[a], &products[b], &products[c], &products[d]
+	n := len(src)
+	_ = d0[n-1]
+	_ = d1[n-1]
+	_ = d2[n-1]
+	_ = d3[n-1]
+	for i, v := range src {
+		d0[i] ^= ra[v]
+		d1[i] ^= rb[v]
+		d2[i] ^= rc[v]
+		d3[i] ^= rd[v]
+	}
 }
 
 // scale does v[i] *= c in place. x + (c+1)*x = c*x in characteristic two.

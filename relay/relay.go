@@ -988,7 +988,7 @@ func (s *Server) recvLoop(ctx context.Context, conn PacketWire) error {
 			}
 			pkt, key = inner, k
 		}
-		s.handle(ctx, append([]byte(nil), pkt...), addr, key)
+		s.handle(ctx, pkt, addr, key)
 	}
 }
 
@@ -1009,15 +1009,21 @@ func (s *Server) handle(ctx context.Context, pkt []byte, addr *net.UDPAddr, key 
 	if ss == nil || (key >= 0 && ss.key != s.keys.keys[key]) {
 		return
 	}
-	evs, path, err := ss.link.DecodeOn(pkt)
+	var ctrlArr [2]link.Event
+	ctrl := ctrlArr[:0]
+	path, err := ss.link.DecodeOnBorrowed(pkt, func(ev link.Event) {
+		if ev.Type == link.EventData {
+			s.deliverUpBorrowed(ss, ev)
+			return
+		}
+		ctrl = append(ctrl, ev)
+	})
 	if err != nil {
 		return
 	}
 	ss.touch(path, addr) // roaming: trust the source only after the AEAD verified
-	for _, ev := range evs {
+	for _, ev := range ctrl {
 		switch ev.Type {
-		case link.EventData:
-			s.deliverUp(ss, ev)
 		case link.EventProbeReq:
 			s.respondProbeReq(ss, ev.Gen, ev.Specs)
 		case link.EventShapeCfg:
@@ -1040,6 +1046,15 @@ func (s *Server) handle(ctx context.Context, pkt []byte, addr *net.UDPAddr, key 
 			}
 		}
 	}
+}
+
+func (s *Server) deliverUpBorrowed(ss *serverSession, ev link.Event) {
+	if ss.rb == nil || !ev.Ordered {
+		s.writeUp(ss, ev.Data)
+		return
+	}
+	ev.Data = append([]byte(nil), ev.Data...)
+	s.deliverUp(ss, ev)
 }
 
 // deliverUp writes a decoded inner packet to the session's upstream. With Reorder
@@ -2816,7 +2831,21 @@ func (c *Client) pumpWire(ctx context.Context) {
 			c.reconnect(false)
 			continue
 		}
-		evs, err := l.Decode(buf[:n])
+		var ctrlArr [2]link.Event
+		ctrl := ctrlArr[:0]
+		err = l.DecodeBorrowed(buf[:n], func(ev link.Event) {
+			if ev.Type == link.EventData {
+				if rb != nil && ev.Ordered {
+					data := append([]byte(nil), ev.Data...)
+					deliver(rb.Push(ev.Seq, data, now))
+					deliver(rb.Flush(now)) // release a timed-out gap even under steady traffic (parity with deliverUp)
+				} else if herr := c.handUp(ev.Data); herr != nil {
+					c.cfg.logf("app write: %v", herr)
+				}
+				return
+			}
+			ctrl = append(ctrl, ev)
+		})
 		c.wireReadMu.Unlock()
 		if err != nil {
 			if errors.Is(err, crypto.ErrAuth) || errors.Is(err, crypto.ErrWrongSession) {
@@ -2827,15 +2856,8 @@ func (c *Client) pumpWire(ctx context.Context) {
 		c.mu.Lock()
 		c.lastRX = now // path is alive (used by failover health)
 		c.mu.Unlock()
-		for _, ev := range evs {
+		for _, ev := range ctrl {
 			switch ev.Type {
-			case link.EventData:
-				if rb != nil && ev.Ordered {
-					deliver(rb.Push(ev.Seq, ev.Data, now))
-					deliver(rb.Flush(now)) // release a timed-out gap even under steady traffic (parity with deliverUp)
-				} else if err := c.handUp(ev.Data); err != nil {
-					c.cfg.logf("app write: %v", err)
-				}
 			case link.EventProbe:
 				if c.cal != nil {
 					c.cal.OnProbe(ev.Gen, ev.ProbeSize)

@@ -63,10 +63,13 @@ type Encoder struct {
 	keepAge             time.Duration // and how long a sealed generation stays of use (0: no limit)
 	kept                []sealedGen   // kept generations, live from keptHead on, ids consecutive
 	keptHead, keptBytes int
+	freeRows            [][]byte         // bounded cache of recycled source row buffers
 	now                 func() time.Time // clock; tests replace it
 	cauchy              bool             // emit deterministic GF(256) Cauchy MDS seeds when k+r < 256
 	highLoss            bool             // allow HARQ MoreRepairs beyond k+8 total emitted repairs
 }
+
+const maxEncoderFreeRows = 256
 
 // sealedGen is a closed generation kept to answer requests for more repairs.
 type sealedGen struct {
@@ -99,15 +102,43 @@ func (e *Encoder) SetHighLoss(on bool) { e.highLoss = on }
 func (e *Encoder) SetRetention(gens, maxBytes int, maxAge time.Duration) {
 	if gens <= 0 {
 		e.keepGens, e.keepBytes, e.keepAge, e.kept, e.keptHead, e.keptBytes = 0, 0, 0, nil, 0, 0
+		e.freeRows = nil
 		return
 	}
 	e.keepGens, e.keepBytes, e.keepAge = gens, maxBytes, maxAge
-	e.trimKept()
+	e.recycleSlice(e.trimKept())
 }
 
 // Expire lets go of the kept generations past the age limit, even while nothing is
 // sealed to prompt it.
-func (e *Encoder) Expire() { e.trimKept() }
+func (e *Encoder) Expire() { e.recycleSlice(e.trimKept()) }
+
+func (e *Encoder) takeRow() []byte {
+	n := len(e.freeRows)
+	if n == 0 {
+		return nil
+	}
+	buf := e.freeRows[n-1]
+	e.freeRows[n-1] = nil
+	e.freeRows = e.freeRows[:n-1]
+	return buf
+}
+
+func (e *Encoder) recycleRow(buf []byte) {
+	if cap(buf) > 0 && cap(buf) <= 2048 && len(e.freeRows) < maxEncoderFreeRows {
+		e.freeRows = append(e.freeRows, buf)
+	}
+}
+
+func (e *Encoder) recycleSlice(src [][]byte) {
+	full := src[:cap(src)]
+	for i := range full {
+		if full[i] != nil {
+			e.recycleRow(full[i])
+			full[i] = nil
+		}
+	}
+}
 
 // KeptBytes reports the source payload bytes held for kept generations.
 func (e *Encoder) KeptBytes() int { return e.keptBytes }
@@ -128,7 +159,11 @@ func (e *Encoder) AddSource(payload []byte) (gen uint32, idx int) {
 	} else {
 		e.cur = append(e.cur, nil)
 	}
-	e.cur[idx] = putSymbol(e.cur[idx], payload)
+	buf := e.cur[idx]
+	if buf == nil {
+		buf = e.takeRow()
+	}
+	e.cur[idx] = putSymbol(buf, payload)
 	e.size = max(e.size, symLenHdr+len(payload))
 	e.bytes += len(payload)
 	return gen, idx
@@ -272,6 +307,9 @@ func (e *Encoder) trimKept() (spare [][]byte) {
 	for live := len(e.kept) - e.keptHead; live > 0 && (live > e.keepGens || (e.keepBytes > 0 && e.keptBytes > e.keepBytes) ||
 		(e.keepAge > 0 && now.Sub(e.kept[e.keptHead].at) > e.keepAge)); live-- {
 		e.keptBytes -= e.kept[e.keptHead].bytes
+		if spare != nil {
+			e.recycleSlice(spare)
+		}
 		spare = e.kept[e.keptHead].src
 		e.kept[e.keptHead] = sealedGen{}
 		e.keptHead++
@@ -406,6 +444,7 @@ type Decoder struct {
 	rebuilt  []*genState // rebuilt from repairs and not yet counted, oldest first
 	spare    symbols     // empty row slices from a completed generation
 	free     [][]byte    // bounded cache of private source and repair buffers
+	freeGens []*genState // bounded cache of recycled genState structs
 	borrowed []Recovered // read-only views valid until the next Add
 	solver   solver      // coefficient scratch only, never holds delivered payloads
 	cauchy   bool        // interpret MSB-tagged RepairMeta.Seed as GF(256) Cauchy row
@@ -442,9 +481,11 @@ type genState struct {
 	arrived  int
 	seen     sourceSet
 	nRepairs int       // repairs held when it was solved, for the report
-	solvedAt time.Time // when it was rebuilt from repairs
-	opened   time.Time // first symbol of this generation seen
-	last     time.Time // latest symbol of this generation seen
+	solvedAt  time.Time // when it was rebuilt from repairs
+	opened    time.Time // first symbol of this generation seen
+	last      time.Time // latest symbol of this generation seen
+	inRebuilt bool      // referenced by Decoder.rebuilt until lateGrace expires
+	retired   bool      // removed from Decoder.gens by retireOld
 }
 
 // GenReport is how one generation ended, for diagnostics: enough to tell a
@@ -505,7 +546,12 @@ const lateGrace = 200 * time.Millisecond
 // sweep counts the rebuilt generations whose grace has run out.
 func (d *Decoder) sweep(now time.Time) {
 	for len(d.rebuilt) > 0 && now.Sub(d.rebuilt[0].solvedAt) >= lateGrace {
-		d.finalize(d.rebuilt[0])
+		gs := d.rebuilt[0]
+		d.finalize(gs)
+		gs.inRebuilt = false
+		if gs.retired {
+			d.recycleGen(gs)
+		}
 		d.rebuilt[0] = nil
 		d.rebuilt = d.rebuilt[1:]
 	}
@@ -689,7 +735,17 @@ func (d *Decoder) gen(g uint32, now time.Time) *genState {
 	if _, gone := d.retired[g]; gone {
 		return nil
 	}
-	gs := &genState{symbols: d.spare, opened: now, last: now}
+	var gs *genState
+	if n := len(d.freeGens); n > 0 {
+		gs = d.freeGens[n-1]
+		d.freeGens[n-1] = nil
+		d.freeGens = d.freeGens[:n-1]
+		gs.symbols = d.spare
+		gs.opened = now
+		gs.last = now
+	} else {
+		gs = &genState{symbols: d.spare, opened: now, last: now}
+	}
 	d.spare = symbols{}
 	d.gens[g] = gs
 	d.order = append(d.order, g)
@@ -720,6 +776,12 @@ func (d *Decoder) retireOld(now time.Time) {
 			delete(d.gens, old)
 		}
 		d.retired[old] = retire(gs)
+		if gs != nil {
+			gs.retired = true
+			if !gs.inRebuilt {
+				d.recycleGen(gs)
+			}
+		}
 		d.retiredList = append(d.retiredList, old)
 		if len(d.retiredList) > 4*d.maxGens {
 			delete(d.retired, d.retiredList[0])
@@ -913,6 +975,7 @@ func (d *Decoder) trySolve(gen uint32, gs *genState, out []Recovered, borrow boo
 	}
 	gs.solved, gs.recovered = true, true
 	gs.nRepairs, gs.solvedAt = len(gs.repairs), d.now()
+	gs.inRebuilt = true
 	d.rebuilt = append(d.rebuilt, gs) // count late originals until lateGrace
 	for i, idx := range s.missing {
 		sym := gs.repairs[s.order[i]].coded[:gs.e]
@@ -973,6 +1036,13 @@ func (d *Decoder) takeRow() []byte {
 func (d *Decoder) recycle(buf []byte) {
 	if cap(buf) <= 2048 && len(d.free) < 128 {
 		d.free = append(d.free, buf)
+	}
+}
+
+func (d *Decoder) recycleGen(gs *genState) {
+	if len(d.freeGens) < 64 {
+		*gs = genState{}
+		d.freeGens = append(d.freeGens, gs)
 	}
 }
 

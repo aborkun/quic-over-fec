@@ -970,3 +970,62 @@ func TestLinkBulkTailFlushAndAdaptiveTau(t *testing.T) {
 		t.Fatalf("post-quiet tailTau = %v, want %v", gotTau, bulkTailMinTau)
 	}
 }
+
+func TestLinkQueueGateSuppressesCongestionAmplification(t *testing.T) {
+	cli, _ := pair(t)
+	cli.EnableFEC(24, 1)
+	cli.EnableDualLane(4)
+	cli.EnableHARQ(HARQConfig{})
+
+	now := time.Now()
+	minRTT := 100 * time.Millisecond
+
+	// 1. Uncongested path (queue = 3ms << 20ms threshold): after clean dwell,
+	// SetRedundancy records cleanRedundancy and bulk emits full peer-requested r.
+	cli.updateQueueGate(3*time.Millisecond, minRTT, now.Add(-time.Second))
+	cli.updateQueueGate(3*time.Millisecond, minRTT, now)
+	cli.SetRedundancy(8) // e.g., 10% pure random loss
+	cli.mu.Lock()
+	if got := cli.bulkRedundancyLocked(24, now); got != 8 {
+		cli.mu.Unlock()
+		t.Fatalf("uncongested bulkRedundancyLocked = %d, want 8", got)
+	}
+	cli.mu.Unlock()
+
+	// 2. Standing bottleneck queue builds (queue = 60ms >= 20% of 100ms):
+	// queueCongested latches and caps bulk redundancy at pre-congestion cleanRedundancy (8)
+	// even if peer reports 22 repairs/gen from tail drops.
+	for i := 0; i < 8; i++ {
+		cli.updateQueueGate(60*time.Millisecond, minRTT, now.Add(time.Duration(i+1)*20*time.Millisecond))
+	}
+	if !cli.egressQueueCongested(now.Add(200 * time.Millisecond)) {
+		t.Fatal("expected queue gate to latch congested under 60ms standing queue")
+	}
+	cli.SetRedundancy(22)
+	cli.mu.Lock()
+	if got := cli.bulkRedundancyLocked(24, now.Add(200*time.Millisecond)); got != 8 {
+		cli.mu.Unlock()
+		t.Fatalf("congested bulkRedundancyLocked = %d, want clean cap 8", got)
+	}
+	// Lane H interactive protection must remain intact during bulk congestion.
+	if hi := cli.hiRedundancyLocked(4); hi < 2 {
+		cli.mu.Unlock()
+		t.Fatalf("Lane H redundancy dropped to %d during bulk congestion, want >=2", hi)
+	}
+	cli.mu.Unlock()
+
+	// HARQ AnswerNack must be suppressed while egress queue is congested.
+	if ans := cli.AnswerNack([]frame.NackEntry{{Gen: 0, Have: 20, Try: 0}}); len(ans) != 0 {
+		t.Fatalf("expected HARQ AnswerNack suppressed while congested, got %d repairs", len(ans))
+	}
+
+	// 3. Queue drains (queue = 2ms <= 10ms exit threshold): gate clears and
+	// restores full redundancy.
+	tDrain := now.Add(300 * time.Millisecond)
+	for i := 0; i < 16; i++ {
+		cli.updateQueueGate(2*time.Millisecond, minRTT, tDrain.Add(time.Duration(i)*20*time.Millisecond))
+	}
+	if cli.egressQueueCongested(tDrain.Add(400 * time.Millisecond)) {
+		t.Fatal("expected queue gate to clear after standing queue drained")
+	}
+}

@@ -6,6 +6,8 @@ package fec
 
 import "golang.org/x/sys/cpu"
 
+const pureGoKernel = false
+
 func addMulBlocks(dst, src *byte, n int, c byte) bool {
 	if !cpu.ARM64.HasASIMD {
 		return false

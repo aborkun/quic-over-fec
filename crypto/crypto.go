@@ -60,6 +60,8 @@ const (
 	// PSKSize is the exact key size expected by the session layer. DerivePSK
 	// always returns this many bytes.
 	PSKSize = 32
+	// NonceSize is the AES-GCM nonce length in bytes (for caller-owned scratch).
+	NonceSize = nonceSize
 
 	keySize   = PSKSize
 	pubSize   = 32
@@ -315,6 +317,14 @@ func (s *Session) SealPathAppend(dst []byte, path uint8, frame []byte) []byte {
 // buf[HeaderLen : HeaderLen+frameLen] in place. buf must have
 // cap(buf) >= Overhead+frameLen. Returns the sealed wire datagram.
 func (s *Session) SealPathInPlace(buf []byte, path uint8, frameLen int) []byte {
+	var nonce [nonceSize]byte
+	return s.SealPathInPlaceWithNonce(buf, path, frameLen, &nonce)
+}
+
+// SealPathInPlaceWithNonce is SealPathInPlace using a caller-owned nonce
+// scratch buffer so the nonce slice does not escape to the heap across the
+// cipher.AEAD interface call on the hot path.
+func (s *Session) SealPathInPlaceWithNonce(buf []byte, path uint8, frameLen int, nonce *[nonceSize]byte) []byte {
 	k, ctr := s.nextSend(path, false)
 	need := Overhead + frameLen
 	if cap(buf) < need {
@@ -323,7 +333,7 @@ func (s *Session) SealPathInPlace(buf []byte, path uint8, frameLen int) []byte {
 	buf = buf[:need]
 	binary.BigEndian.PutUint32(buf[0:4], s.id)
 	binary.BigEndian.PutUint64(buf[4:12], ctr)
-	var nonce [nonceSize]byte
+	nonce[0], nonce[1], nonce[2], nonce[3] = 0, 0, 0, 0
 	binary.BigEndian.PutUint64(nonce[4:], ctr)
 	return k.send.Seal(buf[:HeaderLen], nonce[:], buf[HeaderLen:HeaderLen+frameLen], buf[0:HeaderLen])
 }
@@ -386,6 +396,13 @@ func (s *Session) OpenPacket(wire []byte) ([]byte, Packet, error) {
 // OpenPacketInto is OpenPacket that appends the decrypted plaintext to dst[:0],
 // allowing the caller to reuse a scratch buffer across packets.
 func (s *Session) OpenPacketInto(dst, wire []byte) ([]byte, Packet, error) {
+	var nonce [nonceSize]byte
+	return s.OpenPacketIntoWithNonce(dst, wire, &nonce)
+}
+
+// OpenPacketIntoWithNonce is OpenPacketInto using a caller-owned nonce scratch
+// buffer to avoid per-packet heap allocation through the cipher.AEAD interface.
+func (s *Session) OpenPacketIntoWithNonce(dst, wire []byte, nonce *[nonceSize]byte) ([]byte, Packet, error) {
 	if len(wire) < Overhead {
 		return nil, Packet{}, ErrShort
 	}
@@ -402,7 +419,7 @@ func (s *Session) OpenPacketInto(dst, wire []byte) ([]byte, Packet, error) {
 	if k == nil || pk.Path >= MaxPaths {
 		return nil, Packet{}, ErrAuth
 	}
-	var nonce [nonceSize]byte
+	nonce[0], nonce[1], nonce[2], nonce[3] = 0, 0, 0, 0
 	binary.BigEndian.PutUint64(nonce[4:], ctr)
 	pt, err := k.recv.Open(dst[:0], nonce[:], wire[HeaderLen:], wire[0:HeaderLen])
 	if err != nil {

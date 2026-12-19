@@ -4,4 +4,6 @@
 
 package fec
 
+const pureGoKernel = true
+
 func addMulBlocks(dst, src *byte, n int, c byte) bool { return false }

@@ -14,14 +14,14 @@ const (
 	bbrMaxCwndBytes       = 16 << 20 // 16 MiB
 	bbrMaxBWRounds        = 10
 	bbrStartupGain        = 2.89
-	bbrCwndGain           = 2.5
+	bbrCwndGain           = 2.0
 	bbrFullBWThresh       = 1.25
 	bbrFullBWRounds       = 3
 	bbrSentRingSize       = 1 << 14 // 16384 slots (> bbrMaxCwndBytes / 1232B)
 	bbrSentRingMask       = bbrSentRingSize - 1
 )
 
-var bbrProbeBWGains = [4]float64{1.25, 0.9, 1.0, 1.0}
+var bbrProbeBWGains = [8]float64{1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0}
 
 type bbrMode uint8
 
@@ -293,7 +293,9 @@ func (b *bbrSender) OnPacketAcked(pn protocol.PacketNumber, priorInFlight protoc
 			b.fullBWRounds++
 			if b.fullBWRounds >= bbrFullBWRounds {
 				b.mode = bbrModeProbeBW
-				b.cycleIdx = 0
+				// Enter ProbeBW on the Drain slot (0.75x) so any queue built
+				// during Startup drains immediately before steady 1.0x cruising.
+				b.cycleIdx = 1
 				b.cycleTimestamp = now
 			}
 		}
